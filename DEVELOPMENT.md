@@ -261,6 +261,7 @@ make bench
 | Новый параметр конфигурации | `internal/config`: модель, представление YAML, проверка ключей, тест |
 | Перенос данных | `internal/relay` |
 | Учётные данные и проверка паролей | `internal/auth/htpasswd` |
+| База GeoIP, определение страны клиента | `internal/config`: `geoip.go` |
 | Журнал, форматы, ротация | `internal/logging` |
 
 ### Обязательные шаги
