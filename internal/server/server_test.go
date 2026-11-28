@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -799,4 +800,86 @@ func readLogLines(t *testing.T, path string) []string {
 		}
 	}
 	return out
+}
+
+// TestServerCloseWithActiveSession проверяет, что остановка сервера не ждёт
+// естественного окончания установленных сессий.
+//
+// Сессия, через которую идёт трафик, может длиться бесконечно. Остановка
+// сервера должна закрывать её, иначе ожидание завершения сессий никогда не
+// заканчивается и процесс приходится убивать.
+func TestServerCloseWithActiveSession(t *testing.T) {
+	target := echoServer(t)
+	srv, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("Write greeting: %v", err)
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(reader, reply); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	// Запрос CONNECT к эхо-серверу.
+	host, port, _ := net.SplitHostPort(target)
+	ip := net.ParseIP(host).To4()
+	request := []byte{0x05, 0x01, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3]}
+	request = append(request, byte(atoiPort(port)>>8), byte(atoiPort(port)))
+	if _, err := conn.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+	// Ответ содержит код, тип адреса, адрес и порт.
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+
+	// Сессия установлена и активна.
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("Write payload: %v", err)
+	}
+	echo := make([]byte, 4)
+	if _, err := io.ReadFull(reader, echo); err != nil {
+		t.Fatalf("Read echo: %v", err)
+	}
+
+	// Остановка завершается быстро, несмотря на активную сессию.
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not finish: the server waits for the active session")
+	}
+
+	// Соединение клиента закрыто.
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := reader.Read(make([]byte, 1)); err == nil {
+		t.Error("expected the client connection to be closed")
+	}
+}
+
+// atoiPort возвращает номер порта из строки.
+func atoiPort(text string) int {
+	port, err := strconv.Atoi(text)
+	if err != nil {
+		return 0
+	}
+	return port
 }

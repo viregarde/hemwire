@@ -137,7 +137,7 @@ func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.A
 		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
 		return
 	}
-	defer target.Close()
+	defer s.closeTracked(target)
 
 	bound := localAddrPort(target)
 	if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
@@ -194,7 +194,7 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 		s.logger.Debug("no peer connected for a bind request", "address", address, "error", err.Error())
 		return
 	}
-	defer peer.Close()
+	defer s.closeTracked(peer)
 
 	// Второй ответ сообщает клиенту, где находится противоположная
 	// сторона.

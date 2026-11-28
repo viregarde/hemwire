@@ -79,6 +79,10 @@ func userAllowed(rule *config.Rule, user string) bool {
 //
 // Внешний адрес конфигурации используется как исходный адрес исходящего
 // соединения.
+//
+// Соединение учитывается в списке активных сессий: при остановке сервера
+// оно закрывается вместе с клиентским, иначе передача данных продолжила бы
+// ждать ответа назначения.
 func (s *Server) dialTarget(address string, timeout time.Duration) (net.Conn, error) {
 	dialer := net.Dialer{
 		Timeout: timeout,
@@ -86,7 +90,12 @@ func (s *Server) dialTarget(address string, timeout time.Duration) (net.Conn, er
 	if local := s.localAddress(address); local != nil {
 		dialer.LocalAddr = local
 	}
-	return dialer.Dial("tcp", address)
+	conn, err := dialer.Dial("tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	s.trackConn(conn)
+	return conn, nil
 }
 
 // localAddress возвращает локальный адрес для исходящего соединения или

@@ -71,7 +71,7 @@ func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip
 		_ = socks.WriteReply4(conn, replyForDialError(err), netip.AddrPort{})
 		return
 	}
-	defer target.Close()
+	defer s.closeTracked(target)
 
 	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPort(target)); err != nil {
 		return
@@ -119,7 +119,7 @@ func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Ad
 	if err != nil {
 		return
 	}
-	defer peer.Close()
+	defer s.closeTracked(peer)
 
 	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPort(peer)); err != nil {
 		return

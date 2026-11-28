@@ -50,6 +50,13 @@ type Server struct {
 	// wg отслеживает работающие сессии.
 	wg sync.WaitGroup
 
+	// connMu защищает список соединений.
+	connMu sync.Mutex
+	// conns — соединения активных сессий: клиентские и соединения с
+	// назначениями. При остановке сервера они закрываются, чтобы сессии
+	// завершились, а не ждали бесконечно.
+	conns map[net.Conn]struct{}
+
 	// sessionSem ограничивает число одновременных сессий.
 	sessionSem chan struct{}
 
@@ -88,6 +95,7 @@ func New(opts Options) (*Server, error) {
 		logger:     logger,
 		counters:   stats.New(),
 		sessionSem: make(chan struct{}, 1024),
+		conns:      make(map[net.Conn]struct{}),
 	}
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
 
@@ -198,6 +206,9 @@ func (s *Server) Serve(ctx context.Context) error {
 }
 
 // Close останавливает сервер и ждёт завершения сессий.
+//
+// Новые соединения перестают приниматься, а установленные сессии закрываются:
+// иначе сервер ждал бы окончания сессий, которые могут длиться бесконечно.
 func (s *Server) Close() error {
 	if s.closed.Swap(true) {
 		return nil
@@ -205,8 +216,44 @@ func (s *Server) Close() error {
 	s.cancel()
 	err := s.listeners.Close()
 	s.udp.close()
+	s.closeConns()
 	s.wg.Wait()
 	return err
+}
+
+// closeConns закрывает соединения активных сессий.
+func (s *Server) closeConns() {
+	s.connMu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+	}
+	s.connMu.Unlock()
+
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+// trackConn добавляет соединение в список активных сессий.
+func (s *Server) trackConn(conn net.Conn) {
+	s.connMu.Lock()
+	s.conns[conn] = struct{}{}
+	s.connMu.Unlock()
+}
+
+// untrackConn убирает соединение из списка активных сессий.
+func (s *Server) untrackConn(conn net.Conn) {
+	s.connMu.Lock()
+	delete(s.conns, conn)
+	s.connMu.Unlock()
+}
+
+// closeTracked закрывает соединение и убирает его из списка активных
+// сессий.
+func (s *Server) closeTracked(conn net.Conn) {
+	s.untrackConn(conn)
+	_ = conn.Close()
 }
 
 // handle обслуживает одно клиентское соединение.
@@ -221,6 +268,9 @@ func (s *Server) handle(conn net.Conn) {
 	remotePort := uint16(conn.RemoteAddr().(*net.TCPAddr).Port)
 
 	// Клиентские правила решают, может ли клиент общаться с сервером.
+	s.trackConn(conn)
+	defer s.untrackConn(conn)
+
 	decision := s.rules.Load().matchClient(remote, remotePort, local)
 	if !decision.Allowed {
 		s.counters.RuleBlock()
