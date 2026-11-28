@@ -18,7 +18,7 @@ ExecStart=/opt/hemwire/hemwire -f /opt/hemwire/hemwire.yaml -p /opt/hemwire/run/
 # Перечитывание конфигурации без разрыва установленных сессий.
 ExecReload=/bin/kill -HUP $MAINPID
 
-# Сервер завершает сессии по SIGTERM и ждёт их окончания.
+# Сервер закрывает установленные сессии по SIGTERM.
 KillSignal=SIGTERM
 TimeoutStopSec=60
 Restart=on-failure
