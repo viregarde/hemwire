@@ -91,13 +91,17 @@ func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip
 
 // handleBindV4 обслуживает запрос BIND клиента SOCKS4.
 func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+	// Адрес и порт из запроса задают сторону, которая подключится к
+	// серверу. Сам сервер слушает на своём локальном адресе.
+	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
+
 	address, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply4(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		return
 	}
 
-	listener, err := net.Listen("tcp", address)
+	listener, err := s.listenBind(conn)
 	if err != nil {
 		_ = socks.WriteReply4(conn, replyForDialError(err), netip.AddrPort{})
 		return
@@ -112,10 +116,9 @@ func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Ad
 	s.counters.SessionStart()
 	defer s.counters.SessionEnd()
 
-	if timeout := cfg.Timeout.ConnectDuration(); timeout > 0 {
-		_ = listener.(*net.TCPListener).SetDeadline(time.Now().Add(timeout))
-	}
-	peer, err := listener.Accept()
+	// Подключение принимается только от стороны, указанной в запросе.
+	bindDeadline(listener, cfg.Timeout.ConnectDuration())
+	peer, err := s.acceptBind(listener, expected, remote)
 	if err != nil {
 		return
 	}

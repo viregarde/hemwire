@@ -548,7 +548,8 @@ func TestServerBind(t *testing.T) {
 	client.Write([]byte{0x05, 0x01, 0x00})
 	io.ReadFull(reader, make([]byte, 2))
 
-	// Клиент просит сервер слушать свободный порт.
+	// Клиент указывает сторону, которая подключится к серверу: адрес и порт
+	// источника. Порт выбирается заранее, чтобы подключиться с него.
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -567,16 +568,23 @@ func TestServerBind(t *testing.T) {
 	if head[1] != 0x00 {
 		t.Fatalf("reply code = %d, want 0", head[1])
 	}
+	// Ответ содержит тип адреса, адрес и порт прослушивания.
 	bound := make([]byte, 6)
 	if _, err := io.ReadFull(reader, bound); err != nil {
 		t.Fatalf("Read bound address: %v", err)
 	}
 	listenPort := binary.BigEndian.Uint16(bound[4:6])
+	if listenPort == 0 {
+		t.Error("the server returned an empty bound port")
+	}
 
-	// Удалённая сторона подключается к прослушивающему сокету сервера.
+	// Удалённая сторона подключается к прослушивающему сокету сервера с
+	// порта, указанного в запросе.
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort))
+		c, err := net.DialTCP("tcp",
+			&net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: port},
+			&net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(listenPort)})
 		if err != nil {
 			return
 		}
@@ -1235,4 +1243,145 @@ func TestServerUDPFragmentsReassembled(t *testing.T) {
 	if got := string(buf[10:n]); got != "первая вторая" {
 		t.Errorf("payload = %q, want %q", got, "первая вторая")
 	}
+}
+
+// bindRequest отправляет запрос BIND и возвращает номер порта
+// прослушивания из ответа.
+func bindRequest(t *testing.T, proxyAddr string, expected netip.AddrPort) (net.Conn, *bufio.Reader, uint16) {
+	t.Helper()
+	client, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(client)
+	if _, err := client.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("Write greeting: %v", err)
+	}
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	addr := expected.Addr()
+	if !addr.Is4() {
+		addr = netip.MustParseAddr("0.0.0.0")
+	}
+	v4 := addr.As4()
+	request := []byte{0x05, 0x02, 0x00, 0x01}
+	request = append(request, v4[:]...)
+	request = append(request, byte(expected.Port()>>8), byte(expected.Port()))
+	if _, err := client.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+	bound := make([]byte, 6)
+	if _, err := io.ReadFull(reader, bound); err != nil {
+		t.Fatalf("Read bound address: %v", err)
+	}
+	return client, reader, binary.BigEndian.Uint16(bound[4:6])
+}
+
+// TestServerBindRejectsWrongSource проверяет, что подключение от постороннего
+// адреса не принимается, а легитимное подключение проходит.
+//
+// Иначе посторонний, узнавший номер порта прослушивания, смог бы получить
+// данные сессии.
+func TestServerBindRejectsWrongSource(t *testing.T) {
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	// Заявлен источник на одном loopback-адресе, а посторонний подключается
+	// с другого.
+	expected := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 40000)
+	client, reader, listenPort := bindRequest(t, proxyAddr, expected)
+
+	// Посторонний подключается с другого адреса и передаёт данные: они не
+	// должны попасть в сессию клиента.
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		c, err := net.DialTCP("tcp",
+			&net.TCPAddr{IP: net.IP{127, 0, 0, 2}},
+			&net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(listenPort)})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.Write([]byte("intruder"))
+		time.Sleep(time.Second)
+	}()
+
+	// Легитимное подключение с заявленного адреса принимается.
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		c, err := net.DialTCP("tcp",
+			&net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(expected.Port())},
+			&net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(listenPort)})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		time.Sleep(100 * time.Millisecond)
+		c.Write([]byte("from peer"))
+		time.Sleep(time.Second)
+	}()
+
+	// Второй ответ сообщает клиенту, где находится противоположная
+	// сторона.
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(reader, reply); err != nil {
+		t.Fatalf("Read second reply: %v", err)
+	}
+	if reply[1] != 0x00 {
+		t.Fatalf("second reply code = %d, want 0", reply[1])
+	}
+	if reply[3] != byte(socks.AtypIPv4) {
+		t.Fatalf("address type = %d, want 1", reply[3])
+	}
+
+	// Клиент получает данные легитимной стороны, а не постороннего.
+	buf := make([]byte, 64)
+	n, err := client.Read(buf)
+	if err != nil {
+		t.Fatalf("Read data: %v", err)
+	}
+	if got := string(buf[:n]); got != "from peer" {
+		t.Errorf("data = %q, want %q", got, "from peer")
+	}
+}
+
+// TestServerBindZeroTarget проверяет, что при незаявленном источнике
+// принимается первое подключение.
+func TestServerBindZeroTarget(t *testing.T) {
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	client, reader, listenPort := bindRequest(t, proxyAddr, netip.AddrPort{})
+
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort))
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		time.Sleep(100 * time.Millisecond)
+		c.Write([]byte("from peer"))
+		time.Sleep(time.Second)
+	}()
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read second reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("second reply code = %d, want 0", head[1])
+	}
+	_ = client
 }

@@ -161,14 +161,17 @@ func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.A
 
 // handleBind обслуживает запрос BIND.
 func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+	// Адрес и порт из запроса задают сторону, которая подключится к
+	// серверу. Сам сервер слушает на своём локальном адресе.
+	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
+
 	address, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		return
 	}
 
-	// Сервер слушает запрошенный адрес и порт.
-	listener, err := net.Listen("tcp", address)
+	listener, err := s.listenBind(conn)
 	if err != nil {
 		s.logger.Debug("failed to listen for a bind request", "address", address, "error", err.Error())
 		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
@@ -185,11 +188,9 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 	s.counters.SessionStart()
 	defer s.counters.SessionEnd()
 
-	// Клиент должен подключиться к прослушивающему сокету.
-	if timeout := cfg.Timeout.ConnectDuration(); timeout > 0 {
-		_ = listener.(*net.TCPListener).SetDeadline(time.Now().Add(timeout))
-	}
-	peer, err := listener.Accept()
+	// Подключение принимается только от стороны, указанной в запросе.
+	bindDeadline(listener, cfg.Timeout.ConnectDuration())
+	peer, err := s.acceptBind(listener, expected, remote)
 	if err != nil {
 		s.logger.Debug("no peer connected for a bind request", "address", address, "error", err.Error())
 		return
