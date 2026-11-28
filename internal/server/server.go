@@ -266,6 +266,9 @@ func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
 
 	cfg := s.cfg.Load()
+
+	// Время состояния FIN-WAIT-2 задаётся для всех соединений сессии.
+	applyTCPFinWait(conn, cfg)
 	remote, _ := netip.AddrFromSlice(conn.RemoteAddr().(*net.TCPAddr).IP)
 	remote = remote.Unmap()
 	local, _ := netip.AddrFromSlice(conn.LocalAddr().(*net.TCPAddr).IP)

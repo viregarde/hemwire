@@ -88,6 +88,17 @@ func relay(dst, src Conn) (int64, error) {
 	return copyBuffer(dst, src)
 }
 
+// Activity — соединение, умеющее сообщать о переданных байтах.
+//
+// Передача через splice(2) выполняется внутри ядра и не проходит через
+// буферы процесса, поэтому обёртка над чтением не видит переданные данные.
+// Такие соединения сообщают о них через счётчики ядра.
+type Activity interface {
+	// Activity возвращает число байтов, переданных соединением, и признак
+	// того, что эти данные доступны.
+	Activity() (uint64, bool)
+}
+
 // Counter подсчитывает байты сессии.
 type Counter interface {
 	// AddIn учитывает байты, полученные от клиентов.
@@ -115,6 +126,15 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 	if timeout > 0 {
 		go refreshDeadlines(client, target, timeout, stopRefresh)
 		defer close(stopRefresh)
+	}
+
+	// Сторож следит за передачей данных: предельное время чтения не
+	// действует, пока чтение выполняется внутри splice(2), поэтому простой
+	// сессии определяется по счётчикам ядра.
+	stopWatch := make(chan struct{})
+	if timeout > 0 {
+		go watchIdle(client, target, timeout, stopWatch)
+		defer close(stopWatch)
 	}
 
 	done := make(chan struct{}, 2)
@@ -151,6 +171,73 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 	_ = target.Close()
 
 	return result
+}
+
+// watchIdle закрывает соединения сессии, если данные не передаются дольше
+// заданного времени.
+//
+// Передача через splice(2) выполняется внутри ядра, поэтому предельное
+// время чтения не срабатывает, пока чтение блокировано. Наблюдение за
+// счётчиками ядра позволяет заметить простой независимо от способа
+// передачи.
+func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{}) {
+	interval := timeout / 4
+	if interval < 250*time.Millisecond {
+		interval = 250 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var last uint64
+	var known bool
+	lastChange := time.Now()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			current, ok := sessionActivity(client, target)
+			if !ok {
+				// Счётчики недоступны: простой определяется предельным
+				// временем чтения.
+				continue
+			}
+			if !known || current != last {
+				known = true
+				last = current
+				lastChange = time.Now()
+				continue
+			}
+			if time.Since(lastChange) >= timeout {
+				// Закрытие разблокирует чтение внутри splice(2).
+				_ = client.Close()
+				_ = target.Close()
+				return
+			}
+		}
+	}
+}
+
+// sessionActivity возвращает суммарное число переданных байтов сессии.
+//
+// Возвращает false, если счётчики недоступны.
+func sessionActivity(conns ...Conn) (uint64, bool) {
+	var total uint64
+	known := false
+	for _, conn := range conns {
+		a, ok := conn.(Activity)
+		if !ok {
+			continue
+		}
+		value, ok := a.Activity()
+		if !ok {
+			continue
+		}
+		total += value
+		known = true
+	}
+	return total, known
 }
 
 // refreshDeadlines поддерживает предельное время соединений с запасом

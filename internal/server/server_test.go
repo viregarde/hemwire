@@ -1818,3 +1818,221 @@ func TestServerSocksRuleThrottle(t *testing.T) {
 		t.Errorf("reply code = %d, want %d", code, socks.RepNotAllowed)
 	}
 }
+
+// TestConnectTimeout проверяет, что правило переопределяет общий таймаут
+// установки соединения.
+func TestConnectTimeout(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Timeout.Connect = 30
+
+	// Правило без своего таймаута: используется общий.
+	if got := connectTimeout(nil, cfg); got != 30*time.Second {
+		t.Errorf("timeout = %v, want 30s", got)
+	}
+	if got := connectTimeout(&config.Rule{}, cfg); got != 30*time.Second {
+		t.Errorf("timeout = %v, want 30s", got)
+	}
+
+	// Правило со своим таймаутом: используется он.
+	rule := &config.Rule{TimeoutConnect: 5}
+	if got := connectTimeout(rule, cfg); got != 5*time.Second {
+		t.Errorf("timeout = %v, want 5s", got)
+	}
+}
+
+// TestIOTimeout проверяет, что правило переопределяет общий таймаут простоя.
+func TestIOTimeout(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Timeout.IO = 120
+
+	if got := ioTimeout(nil, cfg, false); got != 120*time.Second {
+		t.Errorf("timeout = %v, want 120s", got)
+	}
+	if got := ioTimeout(&config.Rule{}, cfg, false); got != 120*time.Second {
+		t.Errorf("timeout = %v, want 120s", got)
+	}
+
+	rule := &config.Rule{TimeoutIO: 7}
+	if got := ioTimeout(rule, cfg, false); got != 7*time.Second {
+		t.Errorf("timeout = %v, want 7s", got)
+	}
+}
+
+// TestIOTimeoutProtocol проверяет, что для каждого протокола берётся свой
+// общий таймаут простоя.
+func TestIOTimeoutProtocol(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Timeout.IO = 120
+	cfg.Timeout.IOTCP = 60
+	cfg.Timeout.IOUDP = 30
+
+	if got := ioTimeout(nil, cfg, false); got != 60*time.Second {
+		t.Errorf("timeout = %v, want 60s", got)
+	}
+	if got := ioTimeout(nil, cfg, true); got != 30*time.Second {
+		t.Errorf("timeout = %v, want 30s", got)
+	}
+
+	// Правило переопределяет оба таймаута.
+	rule := &config.Rule{TimeoutIO: 7}
+	if got := ioTimeout(rule, cfg, false); got != 7*time.Second {
+		t.Errorf("timeout = %v, want 7s", got)
+	}
+	if got := ioTimeout(rule, cfg, true); got != 7*time.Second {
+		t.Errorf("timeout = %v, want 7s", got)
+	}
+}
+
+// TestServerRuleTimeoutIO проверяет, что таймаут простоя правила действует.
+//
+// Правило с timeout_io задаёт время жизни сессии без передачи данных.
+func TestServerRuleTimeoutIO(t *testing.T) {
+	echo := echoServer(t)
+
+	cfg := defaultConfig()
+	// Общий таймаут простоя не задан: сессия без передачи данных живёт
+	// бесконечно.
+	cfg.Timeout.IO = 0
+	cfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			TimeoutIO: 1},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+	host, portText, _ := net.SplitHostPort(echo)
+	var port uint16
+	fmt.Sscanf(portText, "%d", &port)
+	ip := net.ParseIP(host).To4()
+	request := []byte{0x05, 0x01, 0x00, 0x01}
+	request = append(request, ip...)
+	request = append(request, byte(port>>8), byte(port))
+	conn.Write(request)
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepSuccess) {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+
+	// Сессия без передачи данных закрывается по таймауту правила.
+	start := time.Now()
+	if _, err := reader.Read(make([]byte, 1)); err == nil {
+		t.Error("expected the session to be closed by the timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("the session was closed after %v, want about 1s", elapsed)
+	}
+}
+
+// TestServerRuleTimeoutConnect проверяет, что таймаут установки соединения
+// правила действует.
+//
+// Адрес в пределах сети документации не отвечает: соединение зависает до
+// истечения таймаута.
+func TestServerRuleTimeoutConnect(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Timeout.Connect = 30
+	cfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			TimeoutConnect: 1},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	// Запрос CONNECT к адресу, на который никто не отвечает.
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+	request := []byte{0x05, 0x01, 0x00, 0x01, 192, 0, 2, 1, 0x00, 0x50}
+	conn.Write(request)
+
+	start := time.Now()
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	// Ответ приходит по истечении таймаута правила, а не общего.
+	if elapsed > 10*time.Second {
+		t.Errorf("the reply came after %v, want about 1s", elapsed)
+	}
+	if head[1] == byte(socks.RepSuccess) {
+		t.Error("the connection should not have been established")
+	}
+}
+
+// TestServerIdleTimeout проверяет, что общий таймаут простоя timeouts.io
+// действует.
+//
+// Раньше он не работал при передаче через splice(2): предельное время
+// чтения не действует, пока чтение выполняется внутри ядра.
+func TestServerIdleTimeout(t *testing.T) {
+	echo := echoServer(t)
+
+	cfg := defaultConfig()
+	cfg.Timeout.IO = 1
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+	host, portText, _ := net.SplitHostPort(echo)
+	var port uint16
+	fmt.Sscanf(portText, "%d", &port)
+	ip := net.ParseIP(host).To4()
+	request := []byte{0x05, 0x01, 0x00, 0x01}
+	request = append(request, ip...)
+	request = append(request, byte(port>>8), byte(port))
+	conn.Write(request)
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepSuccess) {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+
+	// Сессия без передачи данных закрывается по таймауту простоя.
+	start := time.Now()
+	if _, err := reader.Read(make([]byte, 1)); err == nil {
+		t.Error("expected the session to be closed by the timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("the session was closed after %v, want about 1s", elapsed)
+	}
+}

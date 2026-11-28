@@ -90,11 +90,11 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 
 	switch req.Command {
 	case socks.CmdConnect:
-		s.handleConnect(conn, req, remote, cfg)
+		s.handleConnect(conn, req, remote, decision.Rule, cfg)
 	case socks.CmdBind:
-		s.handleBind(conn, req, remote, cfg)
+		s.handleBind(conn, req, remote, decision.Rule, cfg)
 	case socks.CmdUDPAssociate:
-		s.handleUDPAssociate(conn, req, remote, remotePort, method, user, cfg)
+		s.handleUDPAssociate(conn, req, remote, remotePort, method, user, decision.Rule, cfg)
 	default:
 		_ = socks.WriteReply(conn, socks.RepCommandNotSupported, netip.AddrPort{})
 	}
@@ -150,7 +150,7 @@ func commandToConfig(cmd socks.Command) config.Command {
 }
 
 // handleConnect обслуживает запрос CONNECT.
-func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
 	if !s.acquireSession() {
@@ -169,7 +169,8 @@ func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.A
 		return
 	}
 
-	target, err := s.dialTarget(addresses, cfg.Timeout.ConnectDuration())
+	// Таймаут установки соединения: правило переопределяет общий.
+	target, err := s.dialTarget(addresses, connectTimeout(rule, cfg))
 	if err != nil {
 		s.logger.Debug("failed to connect to the target", "target", req.Target.String(), "error", err.Error())
 		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
@@ -191,14 +192,17 @@ func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.A
 
 	s.logger.Info("session established", "client", remote.String(), "target", req.Target.String(), "command", "connect")
 
-	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), cfg.Timeout.IODuration(false), s.counters)
+	// Таймаут простоя: правило переопределяет общий.
+	applyTCPFinWait(target, cfg)
+
+	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), ioTimeout(rule, cfg, false), s.counters)
 	s.logger.Debug("session ended", "client", remote.String(),
 		"to_client", fmt.Sprint(result.BytesToClient), "to_target", fmt.Sprint(result.BytesToTarget),
 		"err_client", fmt.Sprint(result.ErrClient), "err_target", fmt.Sprint(result.ErrTarget))
 }
 
 // handleBind обслуживает запрос BIND.
-func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
 	// Адрес и порт из запроса задают сторону, которая подключится к
 	// серверу. Сам сервер слушает на своём локальном адресе.
 	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
@@ -239,7 +243,7 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 	defer s.counters.SessionEnd()
 
 	// Подключение принимается только от стороны, указанной в запросе.
-	bindDeadline(listener, cfg.Timeout.ConnectDuration())
+	bindDeadline(listener, connectTimeout(rule, cfg))
 	peer, err := s.acceptBind(listener, expected, remote)
 	if err != nil {
 		s.logger.Debug("no peer connected for a bind request", "address", address, "error", err.Error())
@@ -257,14 +261,15 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 	_ = conn.SetDeadline(time.Time{})
 	s.logger.Info("session established", "client", remote.String(), "target", address, "command", "bind")
 
-	result := relay.Relay(relay.Wrap(conn), relay.Wrap(peer), cfg.Timeout.IODuration(false), s.counters)
+	applyTCPFinWait(peer, cfg)
+	result := relay.Relay(relay.Wrap(conn), relay.Wrap(peer), ioTimeout(rule, cfg, false), s.counters)
 	s.logger.Debug("session ended", "client", remote.String(),
 		"to_client", fmt.Sprint(result.BytesToClient), "to_target", fmt.Sprint(result.BytesToTarget),
 		"err_client", fmt.Sprint(result.ErrClient), "err_target", fmt.Sprint(result.ErrTarget))
 }
 
 // handleUDPAssociate обслуживает запрос UDP ASSOCIATE.
-func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote netip.Addr, remotePort uint16, method, user string, cfg *config.Config) {
+func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote netip.Addr, remotePort uint16, method, user string, rule *config.Rule, cfg *config.Config) {
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
 	if !s.acquireSession() {
@@ -310,8 +315,8 @@ func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote ne
 	s.logger.Info("session established", "client", remote.String(), "command", "udp associate")
 
 	// Ассоциация завершается, когда клиент закрывает соединение или
-	// истекает таймаут сессии.
-	idle := cfg.Timeout.IODuration(true)
+	// истекает таймаут сессии. Правило переопределяет общий таймаут.
+	idle := ioTimeout(rule, cfg, true)
 	if idle > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(idle))
 	}

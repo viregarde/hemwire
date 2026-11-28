@@ -51,9 +51,9 @@ func (s *Server) handleV4(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 
 	switch req.Command {
 	case socks.CmdConnect:
-		s.handleConnectV4(conn, req, remote, cfg)
+		s.handleConnectV4(conn, req, remote, decision.Rule, cfg)
 	case socks.CmdBind:
-		s.handleBindV4(conn, req, remote, cfg)
+		s.handleBindV4(conn, req, remote, decision.Rule, cfg)
 	default:
 		_ = socks.WriteReply4(conn, socks.RepCommandNotSupported, netip.AddrPort{})
 	}
@@ -76,14 +76,15 @@ func (s *Server) evaluateRequestV4(req *socks.Request, remote netip.Addr, remote
 }
 
 // handleConnectV4 обслуживает запрос CONNECT клиента SOCKS4.
-func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
 	addresses, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply4(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		return
 	}
 
-	target, err := s.dialTarget(addresses, cfg.Timeout.ConnectDuration())
+	// Таймаут установки соединения: правило переопределяет общий.
+	target, err := s.dialTarget(addresses, connectTimeout(rule, cfg))
 	if err != nil {
 		s.logger.Debug("failed to connect to the target", "target", req.Target.String(), "error", err.Error())
 		_ = socks.WriteReply4(conn, replyForDialError(err), netip.AddrPort{})
@@ -102,13 +103,15 @@ func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip
 	_ = conn.SetDeadline(time.Time{})
 	s.logger.Info("session established", "client", remote.String(), "target", req.Target.String(), "command", "connect")
 
-	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), cfg.Timeout.IODuration(false), s.counters)
+	// Таймаут простоя: правило переопределяет общий.
+	applyTCPFinWait(target, cfg)
+	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), ioTimeout(rule, cfg, false), s.counters)
 	s.logger.Debug("session ended", "client", remote.String(),
 		"to_client", result.BytesToClient, "to_target", result.BytesToTarget)
 }
 
 // handleBindV4 обслуживает запрос BIND клиента SOCKS4.
-func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
 	if !s.acquireSession() {
@@ -158,7 +161,7 @@ func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Ad
 	defer s.counters.SessionEnd()
 
 	// Подключение принимается только от стороны, указанной в запросе.
-	bindDeadline(listener, cfg.Timeout.ConnectDuration())
+	bindDeadline(listener, connectTimeout(rule, cfg))
 	peer, err := s.acceptBind(listener, expected, remote)
 	if err != nil {
 		return
@@ -172,7 +175,8 @@ func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Ad
 	_ = conn.SetDeadline(time.Time{})
 	s.logger.Info("session established", "client", remote.String(), "target", address, "command", "bind")
 
-	result := relay.Relay(relay.Wrap(conn), relay.Wrap(peer), cfg.Timeout.IODuration(false), s.counters)
+	applyTCPFinWait(peer, cfg)
+	result := relay.Relay(relay.Wrap(conn), relay.Wrap(peer), ioTimeout(rule, cfg, false), s.counters)
 	s.logger.Debug("session ended", "client", remote.String(),
 		"to_client", result.BytesToClient, "to_target", result.BytesToTarget)
 }

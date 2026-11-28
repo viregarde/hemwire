@@ -380,3 +380,78 @@ func (c *testCounter) inbound() int64 {
 	defer c.mu.Unlock()
 	return c.in
 }
+
+// TestRelayIdleTimeout проверяет, что сессия без передачи данных закрывается
+// по таймауту простоя.
+//
+// Таймаут не может опираться на предельное время чтения: при передаче через
+// splice(2) чтение выполняется внутри ядра и не прерывается дедлайном.
+func TestRelayIdleTimeout(t *testing.T) {
+	addr, stop := startServer(t, func(c net.Conn) {
+		// Сервер молчит: данных нет.
+		time.Sleep(10 * time.Second)
+		c.Close()
+	})
+	defer stop()
+
+	client, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	target, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial target: %v", err)
+	}
+	defer target.Close()
+
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+	target.SetDeadline(time.Now().Add(10 * time.Second))
+
+	start := time.Now()
+	Relay(Wrap(client), Wrap(target), time.Second, nil)
+	elapsed := time.Since(start)
+
+	if elapsed > 5*time.Second {
+		t.Errorf("the session lasted %v, want about 1s", elapsed)
+	}
+}
+
+// TestRelayActiveSessionNotClosed проверяет, что сессия с непрерывной
+// передачей данных не закрывается сторожем простоя.
+func TestRelayActiveSessionNotClosed(t *testing.T) {
+	addr, stop := startServer(t, func(c net.Conn) {
+		// Непрерывная передача данных в течение трёх секунд.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			c.Write([]byte("data"))
+			time.Sleep(50 * time.Millisecond)
+		}
+		c.Close()
+	})
+	defer stop()
+
+	client, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	target, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial target: %v", err)
+	}
+	defer target.Close()
+
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+	target.SetDeadline(time.Now().Add(10 * time.Second))
+
+	start := time.Now()
+	Relay(Wrap(client), Wrap(target), time.Second, nil)
+	elapsed := time.Since(start)
+
+	// Передача шла три секунды: сторож не должен был закрыть сессию
+	// досрочно.
+	if elapsed < 2*time.Second {
+		t.Errorf("the session lasted %v, want about 3s", elapsed)
+	}
+}
