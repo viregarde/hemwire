@@ -29,6 +29,8 @@ type decision struct {
 type ruleSet struct {
 	clientRules []*config.Rule
 	socksRules  []*config.Rule
+	// geo — база GeoIP, по которой определяется страна клиента.
+	geo *config.GeoIP
 
 	mu sync.Mutex
 	// sessions считает активные сессии по правилам.
@@ -50,6 +52,7 @@ func newRuleSet(cfg *config.Config) *ruleSet {
 	return &ruleSet{
 		clientRules: cfg.ClientRules,
 		socksRules:  cfg.SocksRules,
+		geo:         cfg.Geo,
 		sessions:    make(map[*config.Rule]int),
 		throttle:    make(map[*config.Rule]*throttleState),
 	}
@@ -61,13 +64,13 @@ func newRuleSet(cfg *config.Config) *ruleSet {
 // подошло, соединение блокируется.
 func (rs *ruleSet) matchClient(src netip.Addr, srcPort uint16, dst netip.Addr) decision {
 	for _, rule := range rs.clientRules {
-		if !rule.From.Match(src, "") {
+		if !rule.From.MatchGeo(src, "", rs.geo) {
 			continue
 		}
 		if !rule.FromPort.Match(srcPort) {
 			continue
 		}
-		if !rule.To.Match(dst, "") {
+		if !rule.To.MatchGeo(dst, "", rs.geo) {
 			continue
 		}
 		return decision{
@@ -111,13 +114,13 @@ type requestInfo struct {
 // подошло, запрос блокируется.
 func (rs *ruleSet) matchSocks(info requestInfo) decision {
 	for _, rule := range rs.socksRules {
-		if !rule.From.Match(info.Src, "") {
+		if !rule.From.MatchGeo(info.Src, "", rs.geo) {
 			continue
 		}
 		if !rule.FromPort.Match(info.SrcPort) {
 			continue
 		}
-		if !rule.To.Match(info.Dst, info.Host) {
+		if !rule.To.MatchGeo(info.Dst, info.Host, rs.geo) {
 			continue
 		}
 		if !rule.ToPort.Match(info.DstPort) {

@@ -3,6 +3,7 @@ bin/
 *.exe
 *.test
 *.out
+*.dat
 
 # The local configuration and the credentials.
 hemwire.local.yaml

@@ -20,6 +20,8 @@ const (
 	KindDomain
 	// KindHost — соответствует одному имени узла.
 	KindHost
+	// KindGeo — соответствует кодам стран или категорий из базы GeoIP.
+	KindGeo
 )
 
 // Address — разобранная спецификация адреса из правила.
@@ -36,6 +38,8 @@ type Address struct {
 	Prefix netip.Prefix
 	// Name заполняется для KindDomain и KindHost.
 	Name string
+	// GeoCodes заполняется для KindGeo: коды стран или категорий.
+	GeoCodes []string
 	// Text — исходная спецификация, используется при журналировании.
 	Text string
 }
@@ -100,6 +104,11 @@ func ParseAddress(spec string) (Address, error) {
 		return Address{Kind: KindIP, Addr: addr, Text: text}, nil
 	}
 
+	// Список кодов стран: «RU» или «RU,KZ».
+	if codes, err := ParseGeoCodes(text); err == nil {
+		return Address{Kind: KindGeo, GeoCodes: codes, Text: text}, nil
+	}
+
 	// Всё остальное считается именем узла. Имя, похожее на IP-адрес, но
 	// не разбирающееся, отклоняется, поскольку это почти наверняка
 	// опечатка.
@@ -109,6 +118,58 @@ func ParseAddress(spec string) (Address, error) {
 
 	name := strings.ToLower(text)
 	return Address{Kind: KindHost, Name: name, Text: text}, nil
+}
+
+// ParseGeoCodes разбирает список кодов стран или категорий.
+//
+// Коды записываются через запятую: «RU», «RU,KZ». Регистр не имеет
+// значения: коды приводятся к верхнему регистру.
+func ParseGeoCodes(spec string) ([]string, error) {
+	var out []string
+	for _, field := range strings.Split(spec, ",") {
+		code := strings.ToUpper(strings.TrimSpace(field))
+		if code == "" {
+			return nil, fmt.Errorf("empty country code")
+		}
+		if !isGeoCode(code) {
+			return nil, fmt.Errorf("invalid country code %q", field)
+		}
+		out = append(out, code)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no country codes given")
+	}
+	return out, nil
+}
+
+// isGeoCode сообщает, похож ли код на код страны или категории.
+//
+// Код страны состоит из двух заглавных букв, например «RU». Категории базы
+// записываются прописными буквами, через дефис или подчёркивание:
+// «PRIVATE», «RU-BLOCKED». Строчные буквы не допускаются: имена узлов
+// записываются строчными и должны разбираться как имена.
+func isGeoCode(code string) bool {
+	if len(code) < 2 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasLetter = true
+		case c >= '0' && c <= '9':
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter
+}
+
+// isAlpha сообщает, является ли символ буквой латинского алфавита.
+func isAlpha(c byte) bool {
+	return c >= 'A' && c <= 'Z'
 }
 
 // looksLikeIP сообщает, подразумевается ли под текстом IP-адрес.
@@ -160,6 +221,29 @@ func (a Address) Match(addr netip.Addr, host string) bool {
 	default:
 		return false
 	}
+}
+
+// MatchGeo сообщает, соответствует ли адрес кодам стран правила.
+//
+// Для остальных видов адреса результат совпадает с Match: сравнение с
+// базой GeoIP выполняется только для KindGeo.
+func (a Address) MatchGeo(addr netip.Addr, host string, geo *GeoIP) bool {
+	if a.Kind != KindGeo {
+		return a.Match(addr, host)
+	}
+	if geo == nil {
+		return false
+	}
+	code := geo.Lookup(addr)
+	if code == "" {
+		return false
+	}
+	for _, c := range a.GeoCodes {
+		if c == code {
+			return true
+		}
+	}
+	return false
 }
 
 // String возвращает исходную спецификацию.

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -594,5 +596,119 @@ func TestServerBind(t *testing.T) {
 	}
 	if string(buf) != "from peer" {
 		t.Errorf("read %q, want %q", buf, "from peer")
+	}
+}
+
+// geoTestDatabase собирает базу GeoIP с заданными сетями.
+//
+// Файл базы записывается во временный каталог, а конфигурация ссылается на
+// него параметром geoip_file.
+func geoTestDatabase(t *testing.T, dir string, code string, nets ...string) string {
+	t.Helper()
+	varint := func(v uint64) []byte {
+		var out []byte
+		for v >= 0x80 {
+			out = append(out, byte(v)|0x80)
+			v >>= 7
+		}
+		return append(out, byte(v))
+	}
+	field := func(num int, value []byte) []byte {
+		out := varint(uint64(num)<<3 | 2)
+		out = append(out, varint(uint64(len(value)))...)
+		return append(out, value...)
+	}
+
+	entry := field(1, []byte(code))
+	for _, net := range nets {
+		addr, bits, _ := strings.Cut(net, "/")
+		var prefixLen int
+		for _, c := range bits {
+			prefixLen = prefixLen*10 + int(c-'0')
+		}
+		raw := netip.MustParseAddr(addr).AsSlice()
+
+		cidr := field(1, raw)
+		cidr = append(cidr, 0x10)
+		cidr = append(cidr, varint(uint64(prefixLen))...)
+
+		entry = append(entry, field(2, cidr)...)
+	}
+	data := field(1, entry)
+
+	path := filepath.Join(dir, "geoip.dat")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return path
+}
+
+// TestServerClientRuleByCountry проверяет фильтрацию клиентов по стране.
+func TestServerClientRuleByCountry(t *testing.T) {
+	dir := t.TempDir()
+	geoPath := geoTestDatabase(t, dir, "TEST", "127.0.0.0/8")
+
+	cfg := defaultConfig()
+	cfg.GeoIPFile = geoPath
+	cfg.Geo = nil
+	geo, err := config.LoadGeoIP(geoPath)
+	if err != nil {
+		t.Fatalf("LoadGeoIP: %v", err)
+	}
+	cfg.Geo = geo
+	cfg.ClientRules = []*config.Rule{
+		{Type: config.ClientRule, Action: config.Pass,
+			From: config.Address{Kind: config.KindGeo, GeoCodes: []string{"TEST"}},
+			To:   config.AnyAddress(), FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Клиент из сети TEST должен быть принят: соединение не закрывается.
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := reader.Peek(2); err != nil {
+		t.Errorf("клиент из страны TEST отклонён: %v", err)
+	}
+}
+
+// TestServerClientRuleByCountryBlocked проверяет блокировку клиента, чья
+// страна не подходит ни под одно правило.
+func TestServerClientRuleByCountryBlocked(t *testing.T) {
+	dir := t.TempDir()
+	geoPath := geoTestDatabase(t, dir, "OTHER", "127.0.0.0/8")
+
+	cfg := defaultConfig()
+	cfg.GeoIPFile = geoPath
+	geo, err := config.LoadGeoIP(geoPath)
+	if err != nil {
+		t.Fatalf("LoadGeoIP: %v", err)
+	}
+	cfg.Geo = geo
+	cfg.ClientRules = []*config.Rule{
+		{Type: config.ClientRule, Action: config.Block,
+			From: config.Address{Kind: config.KindGeo, GeoCodes: []string{"TEST"}},
+			To:   config.AnyAddress(), FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Соединение закрывается без ответа.
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := reader.Peek(1); err == nil {
+		t.Error("expected the connection to be closed")
 	}
 }

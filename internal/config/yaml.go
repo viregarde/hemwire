@@ -36,6 +36,8 @@ type rawSettings struct {
 	SocksAuth []string `yaml:"socks_auth"`
 	// PasswordFiles — файлы htpasswd с учётными данными.
 	PasswordFiles []string `yaml:"password_files"`
+	// GeoIPFile — файл базы GeoIP, по которой определяется страна клиента.
+	GeoIPFile string `yaml:"geoip_file"`
 	// Timeouts — таймауты сервера.
 	Timeouts rawTimeouts `yaml:"timeouts"`
 	// UDP — параметры UDP-ассоциаций.
@@ -259,6 +261,7 @@ var configKeys = map[string]bool{
 	"external_rotation": true,
 	"socks_auth":        true,
 	"password_files":    true,
+	"geoip_file":        true,
 	"timeouts":          true,
 	"udp":               true,
 	"user":              true,

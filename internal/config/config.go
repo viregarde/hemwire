@@ -143,6 +143,12 @@ type Config struct {
 	SocksAuth []string
 	// PasswordFiles — файлы htpasswd, по которым проверяются пароли.
 	PasswordFiles []string
+	// GeoIPFile — файл базы GeoIP, по которой определяется страна
+	// клиента.
+	GeoIPFile string
+	// Geo — загруженная база GeoIP. Она не заполняется при разборе
+	// конфигурации, а подгружается отдельно.
+	Geo *GeoIP
 	// Timeout — таймауты сервера.
 	Timeout Timeout
 	// UDPPortLow и UDPPortHigh задают диапазон портов для серверной

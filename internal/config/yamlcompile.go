@@ -49,6 +49,8 @@ func (raw *rawConfig) compile(path string) (*Config, error) {
 
 	cfg.PasswordFiles = append(cfg.PasswordFiles, settings.PasswordFiles...)
 
+	cfg.GeoIPFile = settings.GeoIPFile
+
 	settings.Timeouts.apply(&cfg.Timeout)
 
 	if settings.UDP.PortRange != "" {
@@ -78,6 +80,9 @@ func (raw *rawConfig) compile(path string) (*Config, error) {
 	cfg.SocksRules = socksRules
 
 	if err := cfg.resolve(); err != nil {
+		return nil, err
+	}
+	if err := cfg.loadGeoIP(path); err != nil {
 		return nil, err
 	}
 	return cfg, nil
