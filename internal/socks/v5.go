@@ -3,6 +3,7 @@ package socks
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -121,7 +122,8 @@ func ReadRequest(r *bufio.Reader) (*Request, error) {
 	}
 	req := &Request{Version: V5, Command: Command(header[1])}
 	if req.Command != CmdConnect && req.Command != CmdBind && req.Command != CmdUDPAssociate {
-		return nil, malformedf("unknown command %d", header[1])
+		// Клиент должен получить ответ с кодом 0x07.
+		return nil, fmt.Errorf("%w: %d", ErrCommandNotSupported, header[1])
 	}
 	if header[2] != 0x00 {
 		return nil, malformedf("unexpected reserved byte %d, want 0", header[2])
@@ -167,7 +169,8 @@ func readAddress(r *bufio.Reader, atyp AddressType) (Target, error) {
 		}
 		target.Domain = string(name)
 	default:
-		return target, malformedf("unknown address type %d", atyp)
+		// Клиент должен получить ответ с кодом 0x08.
+		return target, fmt.Errorf("%w: %d", ErrAddressNotSupported, atyp)
 	}
 
 	portBuf := make([]byte, 2)

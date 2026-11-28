@@ -63,7 +63,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 	// Клиент отправляет запрос.
 	req, err := socks.ReadRequest(reader)
 	if err != nil {
-		s.logger.Debug("failed to read the request", "client", remote.String(), "error", err.Error())
+		s.replyRequestError(conn, remote, err)
 		return
 	}
 
@@ -86,6 +86,21 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 	default:
 		_ = socks.WriteReply(conn, socks.RepCommandNotSupported, netip.AddrPort{})
 	}
+}
+
+// replyRequestError отвечает клиенту кодом, соответствующим причине
+// отказа в разборе запроса.
+//
+// Спецификация требует отвечать кодом 0x07 на неподдерживаемую команду и
+// кодом 0x08 на неподдерживаемый тип адреса, после чего закрывать соединение.
+func (s *Server) replyRequestError(conn net.Conn, remote netip.Addr, err error) {
+	switch {
+	case errors.Is(err, socks.ErrCommandNotSupported):
+		_ = socks.WriteReply(conn, socks.RepCommandNotSupported, netip.AddrPort{})
+	case errors.Is(err, socks.ErrAddressNotSupported):
+		_ = socks.WriteReply(conn, socks.RepAddressNotSupported, netip.AddrPort{})
+	}
+	s.logger.Debug("failed to read the request", "client", remote.String(), "error", err.Error())
 }
 
 // evaluateRequest оценивает правила socks для запроса.

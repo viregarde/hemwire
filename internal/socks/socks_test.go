@@ -3,6 +3,7 @@ package socks
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"net/netip"
 	"testing"
 )
@@ -94,8 +95,38 @@ func TestReadRequestIPv6(t *testing.T) {
 
 func TestReadRequestUnknownCommand(t *testing.T) {
 	data := []byte{0x05, 0x09, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
-	if _, err := ReadRequest(bufio.NewReader(bytes.NewReader(data))); err == nil {
-		t.Error("expected error for unknown command")
+	_, err := ReadRequest(bufio.NewReader(bytes.NewReader(data)))
+	if err == nil {
+		t.Fatal("expected error for unknown command")
+	}
+	// Ошибка должна указывать, что команда не поддерживается: клиент
+	// получает ответ с кодом 0x07.
+	if !errors.Is(err, ErrCommandNotSupported) {
+		t.Errorf("error = %q, want it to report an unsupported command", err)
+	}
+}
+
+func TestReadRequestUnknownAddressType(t *testing.T) {
+	data := []byte{0x05, 0x01, 0x00, 0x09, 0, 0, 0, 0, 0, 0}
+	_, err := ReadRequest(bufio.NewReader(bytes.NewReader(data)))
+	if err == nil {
+		t.Fatal("expected error for unknown address type")
+	}
+	// Ошибка должна указывать, что тип адреса не поддерживается: клиент
+	// получает ответ с кодом 0x08.
+	if !errors.Is(err, ErrAddressNotSupported) {
+		t.Errorf("error = %q, want it to report an unsupported address type", err)
+	}
+}
+
+func TestReadRequest4UnknownCommand(t *testing.T) {
+	data := []byte{0x04, 0x09, 0x00, 0x50, 0, 0, 0, 0, 0}
+	_, err := ReadRequest4(bufio.NewReader(bytes.NewReader(data)))
+	if err == nil {
+		t.Fatal("expected error for unknown command")
+	}
+	if !errors.Is(err, ErrCommandNotSupported) {
+		t.Errorf("error = %q, want it to report an unsupported command", err)
 	}
 }
 

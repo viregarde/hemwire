@@ -181,6 +181,16 @@ type Request struct {
 // ErrMalformed возвращается, когда сообщение не соответствует протоколу.
 var ErrMalformed = errors.New("malformed SOCKS message")
 
+// ErrCommandNotSupported — команда запроса не поддерживается сервером.
+//
+// Ошибка позволяет отправить клиенту ответ с кодом 0x07.
+var ErrCommandNotSupported = errors.New("command not supported")
+
+// ErrAddressNotSupported — тип адреса в запросе не поддерживается сервером.
+//
+// Ошибка позволяет отправить клиенту ответ с кодом 0x08.
+var ErrAddressNotSupported = errors.New("address type not supported")
+
 // malformedf форматирует ошибку о некорректном сообщении.
 func malformedf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrMalformed, fmt.Sprintf(format, args...))

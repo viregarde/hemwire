@@ -1385,3 +1385,87 @@ func TestServerBindZeroTarget(t *testing.T) {
 	}
 	_ = client
 }
+
+// TestServerUnsupportedCommandReply проверяет, что клиент получает ответ с
+// кодом 0x07 на неподдерживаемую команду.
+func TestServerUnsupportedCommandReply(t *testing.T) {
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	// Команда 0x09 не поддерживается.
+	conn.Write([]byte{0x05, 0x09, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepCommandNotSupported) {
+		t.Errorf("reply code = %d, want %d", head[1], socks.RepCommandNotSupported)
+	}
+}
+
+// TestServerUnsupportedAddressTypeReply проверяет, что клиент получает ответ
+// с кодом 0x08 на неподдерживаемый тип адреса.
+func TestServerUnsupportedAddressTypeReply(t *testing.T) {
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	// Тип адреса 0x09 не поддерживается.
+	conn.Write([]byte{0x05, 0x01, 0x00, 0x09, 0, 0, 0, 0, 0, 0})
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepAddressNotSupported) {
+		t.Errorf("reply code = %d, want %d", head[1], socks.RepAddressNotSupported)
+	}
+}
+
+// TestServerUnsupportedCommandV4Reply проверяет, что клиент SOCKS4 получает
+// отказ с кодом 91 на неподдерживаемую команду.
+func TestServerUnsupportedCommandV4Reply(t *testing.T) {
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Запрос SOCKS4 с неподдерживаемой командой.
+	conn.Write([]byte{0x04, 0x09, 0x00, 0x50, 0, 0, 0, 0, 0})
+
+	reply := make([]byte, 8)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if reply[0] != 0x00 || reply[1] != 91 {
+		t.Errorf("reply = % x, want 00 5b", reply[:2])
+	}
+}

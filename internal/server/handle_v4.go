@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"net/netip"
 	"time"
@@ -18,6 +19,11 @@ import (
 func (s *Server) handleV4(conn net.Conn, reader *bufio.Reader, remote netip.Addr, remotePort uint16, cfg *config.Config) {
 	req, err := socks.ReadRequest4(reader)
 	if err != nil {
+		// SOCKS4 не различает причины отказа: клиент получает отказ с
+		// кодом 91.
+		if errors.Is(err, socks.ErrCommandNotSupported) {
+			_ = socks.WriteReply4(conn, socks.RepCommandNotSupported, netip.AddrPort{})
+		}
 		s.logger.Debug("failed to read the request", "client", remote.String(), "error", err.Error())
 		return
 	}

@@ -3,6 +3,7 @@ package socks
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net/netip"
 	"strings"
@@ -38,7 +39,8 @@ func ReadRequest4(r *bufio.Reader) (*Request, error) {
 	case cmd4Bind:
 		cmd = CmdBind
 	default:
-		return nil, malformedf("unknown command %d", header[1])
+		// Клиент должен получить отказ с кодом 91.
+		return nil, fmt.Errorf("%w: %d", ErrCommandNotSupported, header[1])
 	}
 
 	req := &Request{Version: V4, Command: cmd}
