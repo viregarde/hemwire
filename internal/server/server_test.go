@@ -1185,3 +1185,54 @@ func TestServerUDPAssociateSourceFixed(t *testing.T) {
 		t.Error("expected no reply: the source differs from the first packet")
 	}
 }
+
+// TestServerUDPFragmentsReassembled проверяет, что фрагментированная
+// датаграмма собирается сервером и передаётся назначению целиком.
+func TestServerUDPFragmentsReassembled(t *testing.T) {
+	echo := udpEchoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	_, _, udpPort := openUDPAssociationWithTarget(t, proxyAddr, netip.AddrPort{})
+	relay := &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(udpPort)}
+
+	// Датаграмма отправляется двумя фрагментами: первый без признака
+	// конца, второй — с ним. Номер фрагмента находится в третьем байте
+	// заголовка.
+	header := []byte{0, 0, 0, 1}
+	header = append(header, echo.IP.To4()...)
+	header = append(header, byte(echo.Port>>8), byte(echo.Port))
+
+	first := append(append([]byte{}, header[0:2]...), 0x01)
+	first = append(first, header[3:]...)
+	first = append(first, "первая "...)
+	if _, err := client.WriteToUDP(first, relay); err != nil {
+		t.Fatalf("Write UDP: %v", err)
+	}
+
+	second := append(append([]byte{}, header[0:2]...), 0x82)
+	second = append(second, header[3:]...)
+	second = append(second, "вторая"...)
+	if _, err := client.WriteToUDP(second, relay); err != nil {
+		t.Fatalf("Write UDP: %v", err)
+	}
+
+	// Назначение получает обе части одной датаграммы.
+	buf := make([]byte, 2048)
+	n, err := client.Read(buf)
+	if err != nil {
+		t.Fatalf("Read UDP: %v", err)
+	}
+	if n < 10 {
+		t.Fatalf("reply is too short: %d bytes", n)
+	}
+	if got := string(buf[10:n]); got != "первая вторая" {
+		t.Errorf("payload = %q, want %q", got, "первая вторая")
+	}
+}

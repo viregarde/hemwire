@@ -2,13 +2,28 @@ package socks
 
 import (
 	"encoding/binary"
-	"fmt"
 	"net/netip"
 )
 
-// UDPFrag — поле фрагментации в заголовке запроса UDP. Поддерживаются
-// только фрагменты со значением ноль, как того требует RFC 1928.
-const UDPFrag = 0
+const (
+	// UDPFrag — поле фрагментации со значением ноль: датаграмма не
+	// фрагментирована.
+	UDPFrag = 0
+	// UDPFragEOL — старший бит поля фрагментации: фрагмент завершает
+	// последовательность.
+	UDPFragEOL = 0x80
+	// UDPFragMax — наибольший допустимый номер фрагмента в
+	// последовательности.
+	UDPFragMax = 127
+)
+
+// Fragment возвращает номер фрагмента и признак конца последовательности.
+//
+// Номер занимает семь младших битов поля, старший бит означает конец
+// последовательности.
+func (u *UDPRequest) Fragment() (number int, last bool) {
+	return int(u.Frag & 0x7f), u.Frag&UDPFragEOL != 0
+}
 
 // UDPRequest — запрос UDP в соответствии с RFC 1928.
 //
@@ -20,6 +35,9 @@ type UDPRequest struct {
 	// DstDomain — имя узла назначения, если запрос содержал его вместо
 	// адреса.
 	DstDomain string
+	// Frag — номер фрагмента в последовательности. Значение UDPFragEOL в
+	// старшем бите означает, что фрагмент завершает последовательность.
+	Frag byte
 	// Data — полезная нагрузка запроса.
 	Data []byte
 }
@@ -40,11 +58,14 @@ func ParseUDPRequest(buf []byte) (*UDPRequest, error) {
 	if len(buf) < 10 {
 		return nil, malformedf("UDP request of %d bytes is too short", len(buf))
 	}
-	if buf[2] != UDPFrag {
-		return nil, fmt.Errorf("UDP fragmentation is not supported")
+	frag := buf[2]
+	// Номер фрагмента занимает семь младших битов и лежит в пределах от 1
+	// до 127; старший бит означает конец последовательности.
+	if number := frag & 0x7f; number > UDPFragMax {
+		return nil, malformedf("invalid fragment number %d in UDP request", number)
 	}
 
-	req := &UDPRequest{}
+	req := &UDPRequest{Frag: frag}
 	switch AddressType(buf[3]) {
 	case AtypIPv4:
 		if len(buf) < 10 {

@@ -57,6 +57,7 @@ func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16,
 		clientAddr: netip.AddrPortFrom(remote, remotePort),
 		relayAddr:  relayAddr,
 		expected:   expected,
+		frag:       newUDPReassembler(),
 		method:     method,
 		user:       user,
 		sockets:    make(map[netip.AddrPort]*udpSocket),
@@ -126,6 +127,8 @@ type udpAssociation struct {
 	// srcAddr — источник пакетов, зафиксированный по первому пакету.
 	// Нулевой адрес означает, что источник ещё не определён.
 	srcAddr netip.AddrPort
+	// frag — сборщик фрагментированных датаграмм.
+	frag *udpReassembler
 	// method — метод аутентификации сессии.
 	method string
 	// user — имя аутентифицированного пользователя сессии.
@@ -247,11 +250,22 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 			continue
 		}
 
+		// Фрагментированная датаграмма пересылается только после сборки.
+		payload, err := a.frag.add(request.Dst, request.Frag, request.Data)
+		if err != nil {
+			a.manager.server.logger.Debug("discarded udp fragment", "to", request.Dst.String(), "error", err.Error())
+			continue
+		}
+		if payload == nil {
+			// Датаграмма ещё не собрана.
+			continue
+		}
+
 		a.manager.server.counters.UDPPacket()
-		a.manager.server.logger.Debug("udp packet", "from", from.String(), "to", request.Dst.String(), "bytes", len(request.Data))
+		a.manager.server.logger.Debug("udp packet", "from", from.String(), "to", request.Dst.String(), "bytes", len(payload))
 		// Заголовок запроса не пересылается: назначение ожидает чистую
 		// полезную нагрузку.
-		if _, err := socket.conn.Write(request.Data); err != nil {
+		if _, err := socket.conn.Write(payload); err != nil {
 			a.manager.server.logger.Debug("failed to send the udp packet", "error", err.Error())
 			a.removeSocket(request.Dst)
 		}
@@ -396,6 +410,9 @@ func (a *udpAssociation) expire(cfg *config.Config) {
 		case <-a.done:
 			return
 		case <-ticker.C:
+			// Фрагменты, для которых истекло время ожидания, отбрасываются.
+			a.frag.cleanup()
+
 			cutoff := time.Now().Add(-idle)
 			a.mu.Lock()
 			var expired []*udpSocket

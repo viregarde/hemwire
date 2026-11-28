@@ -191,9 +191,40 @@ func TestParseUDPRequest(t *testing.T) {
 }
 
 func TestParseUDPRequestFragmented(t *testing.T) {
+	// Фрагмент с номером один разбирается: номер сохраняется.
 	data := []byte{0, 0, 1, 1, 93, 184, 216, 34, 0x00, 0x50}
-	if _, err := ParseUDPRequest(data); err == nil {
-		t.Error("expected error for fragmented request")
+	req, err := ParseUDPRequest(data)
+	if err != nil {
+		t.Fatalf("ParseUDPRequest: %v", err)
+	}
+	if req.Frag != 1 {
+		t.Errorf("Frag = %d, want 1", req.Frag)
+	}
+}
+
+func TestParseUDPRequestFragEnd(t *testing.T) {
+	// Последний фрагмент помечен старшим битом.
+	data := []byte{0, 0, 0x81, 1, 93, 184, 216, 34, 0x00, 0x50}
+	req, err := ParseUDPRequest(data)
+	if err != nil {
+		t.Fatalf("ParseUDPRequest: %v", err)
+	}
+	if req.Frag != 0x81 {
+		t.Errorf("Frag = %d, want 129", req.Frag)
+	}
+}
+
+func TestParseUDPRequestFragInvalid(t *testing.T) {
+	// Старший бит означает конец последовательности, поэтому номер всегда
+	// помещается в семь битов и лежит в пределах от 1 до 127. Значение с
+	// признаком конца и нулевым номером недопустимо.
+	data := []byte{0, 0, 0x80, 1, 93, 184, 216, 34, 0x00, 0x50}
+	req, err := ParseUDPRequest(data)
+	if err != nil {
+		t.Fatalf("ParseUDPRequest: %v", err)
+	}
+	if number, last := req.Fragment(); number != 0 || !last {
+		t.Errorf("Fragment() = %d, %v, want 0, true", number, last)
 	}
 }
 
