@@ -1,0 +1,48 @@
+[Unit]
+Description=hemwire SOCKS proxy server
+Documentation=file:/opt/hemwire/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hemwire
+Group=hemwire
+WorkingDirectory=/opt/hemwire
+
+# Конфигурация проверяется до запуска: ошибка в ней обнаруживается при
+# старте сервиса, а не при первом обращении клиента.
+ExecStartPre=/opt/hemwire/hemwire -V -f /opt/hemwire/hemwire.yaml
+ExecStart=/opt/hemwire/hemwire -f /opt/hemwire/hemwire.yaml -p /opt/hemwire/run/hemwire.pid
+
+# Перечитывание конфигурации без разрыва установленных сессий.
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Сервер завершает сессии по SIGTERM и ждёт их окончания.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+
+# Сервису не нужны дополнительные права.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+# Журнал и файл идентификатора процесса.
+ReadWritePaths=/opt/hemwire/log /opt/hemwire/run
+
+# Много одновременных соединений требует большого числа дескрипторов.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

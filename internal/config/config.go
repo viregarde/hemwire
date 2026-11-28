@@ -1,0 +1,198 @@
+// Пакет config реализует файл конфигурации hemwire.
+//
+// Файл конфигурации задаёт настройки сервера и правила контроля доступа.
+// Поддерживаемый набор директив описан в README.
+package config
+
+import (
+	"fmt"
+	"time"
+)
+
+// LogFormat — формат вывода журнала.
+type LogFormat string
+
+const (
+	// LogFormatText — текстовый формат, удобный для чтения человеком.
+	LogFormatText LogFormat = "text"
+	// LogFormatJSON — формат JSON, пригодный для машинной обработки.
+	LogFormatJSON LogFormat = "json"
+)
+
+// LogRotation задаёт параметры ротации файла журнала по размеру.
+type LogRotation struct {
+	// MaxSizeMB — предел размера файла в мегабайтах. При превышении
+	// предела файл ротируется.
+	MaxSizeMB int
+	// MaxBackups — сколько старых файлов хранить. Ноль означает, что
+	// хранятся все.
+	MaxBackups int
+	// MaxAgeDays — сколько дней хранить старые файлы. Ноль означает, что
+	// срок хранения не ограничен.
+	MaxAgeDays int
+	// Compress — сжимать ли старые файлы.
+	Compress bool
+}
+
+// LogConfig описывает журналирование работы сервера.
+type LogConfig struct {
+	// Level — минимальный уровень записываемых сообщений.
+	Level string
+	// Format — формат записей в файле журнала.
+	Format string
+	// File — путь к файлу журнала. Пустое значение означает, что журнал
+	// пишется только в консоль.
+	File string
+	// Console — писать ли журнал в консоль, если задан файл.
+	Console bool
+	// ConsoleFormat — формат записей в консоли.
+	ConsoleFormat string
+	// Rotation — параметры ротации файла журнала.
+	Rotation LogRotation
+}
+
+// ListenAddress — адрес, на котором сервер принимает соединения.
+type ListenAddress struct {
+	// Address — IP-адрес для прослушивания. Он пуст, когда сервер
+	// слушает все адреса интерфейса.
+	Address string
+	// Interface — имя интерфейса для прослушивания.
+	Interface string
+	// Port — TCP-порт для прослушивания.
+	Port int
+	// Protocol — ограничение семейства адресов.
+	Protocol string
+}
+
+// String возвращает краткое описание адреса прослушивания.
+func (l ListenAddress) String() string {
+	if l.Interface != "" {
+		return fmt.Sprintf("%s port %d", l.Interface, l.Port)
+	}
+	return fmt.Sprintf("%s port %d", l.Address, l.Port)
+}
+
+// Timeout хранит настраиваемые таймауты сервера.
+type Timeout struct {
+	// Negotiate — число секунд, отведённое клиенту на согласование
+	// сессии.
+	Negotiate int
+	// Connect — число секунд, отведённое на установку соединения.
+	Connect int
+	// IO — число секунд, в течение которых установленная сессия может
+	// простаивать.
+	IO int
+	// IOTCP — таймаут простоя для сессий TCP.
+	IOTCP int
+	// IOUDP — таймаут простоя для сессий UDP.
+	IOUDP int
+	// TCPFinWait — таймаут состояния FIN-WAIT-2.
+	TCPFinWait int
+}
+
+// NegotiateDuration возвращает таймаут согласования в виде длительности.
+func (t Timeout) NegotiateDuration() time.Duration {
+	return secondsToDuration(t.Negotiate)
+}
+
+// ConnectDuration возвращает таймаут установления соединения в виде
+// длительности.
+func (t Timeout) ConnectDuration() time.Duration {
+	return secondsToDuration(t.Connect)
+}
+
+// IODuration возвращает таймаут простоя для указанного протокола в виде
+// длительности.
+func (t Timeout) IODuration(udp bool) time.Duration {
+	if udp {
+		if t.IOUDP > 0 {
+			return secondsToDuration(t.IOUDP)
+		}
+	} else if t.IOTCP > 0 {
+		return secondsToDuration(t.IOTCP)
+	}
+	return secondsToDuration(t.IO)
+}
+
+// secondsToDuration переводит число секунд в длительность. Нулевое
+// значение означает «без таймаута».
+func secondsToDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// Config — скомпилированная конфигурация сервера.
+//
+// После создания Config неизменяем, что позволяет передавать его рабочим
+// горутинам без всяких блокировок.
+type Config struct {
+	// Path — файл, из которого прочитана конфигурация.
+	Path string
+	// Log — параметры журналирования.
+	Log LogConfig
+	// Listen — список адресов, на которых сервер принимает соединения.
+	Listen []ListenAddress
+	// External — список адресов для исходящих соединений.
+	External []string
+	// ExternalRotation — способ выбора внешнего адреса.
+	ExternalRotation string
+	// SocksAuth — методы аутентификации, предлагаемые для запросов
+	// SOCKS, в порядке предпочтения.
+	SocksAuth []string
+	// PasswordFiles — файлы htpasswd, по которым проверяются пароли.
+	PasswordFiles []string
+	// Timeout — таймауты сервера.
+	Timeout Timeout
+	// UDPPortLow и UDPPortHigh задают диапазон портов для серверной
+	// стороны UDP-ассоциаций.
+	UDPPortLow  uint16
+	UDPPortHigh uint16
+	// UDPConnectDst включает соединение исходящего UDP-сокета с
+	// назначением.
+	UDPConnectDst bool
+	// ReuseAddr включает SO_REUSEADDR на прослушивающих сокетах.
+	ReuseAddr bool
+	// SamePort заставляет сервер использовать тот же исходный порт, что и
+	// клиент.
+	SamePort bool
+	// UserPrivileged — пользователь, на которого сервер может переключиться.
+	UserPrivileged string
+	// UserUnprivileged — пользователь, от имени которого работает сервер.
+	UserUnprivileged string
+	// ClientRules — правила, определяющие, может ли клиент подключиться.
+	ClientRules []*Rule
+	// SocksRules — правила, определяющие, разрешён ли запрос.
+	SocksRules []*Rule
+	// MaxSessions ограничивает общее число одновременных сессий.
+	MaxSessions int
+	// Warnings — предупреждения, собранные при разборе конфигурации.
+	Warnings []string
+}
+
+// Default возвращает конфигурацию со встроенными значениями по умолчанию.
+func Default() *Config {
+	return &Config{
+		Path: "",
+		Log: LogConfig{
+			Level:         "info",
+			Format:        "json",
+			ConsoleFormat: "text",
+		},
+		Listen:           nil,
+		ExternalRotation: "none",
+		SocksAuth:        []string{"none"},
+		Timeout: Timeout{
+			Negotiate: 30,
+			Connect:   30,
+			IO:        0,
+			IOTCP:     0,
+			IOUDP:     86400,
+		},
+		UDPPortLow:       0,
+		UDPPortHigh:      0,
+		UDPConnectDst:    true,
+		UserUnprivileged: "",
+	}
+}

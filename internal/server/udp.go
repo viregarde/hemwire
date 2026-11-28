@@ -1,0 +1,348 @@
+package server
+
+import (
+	"errors"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	"hemwire/internal/config"
+	"hemwire/internal/socks"
+)
+
+// udpManager управляет UDP-ассоциациями сервера.
+//
+// Ассоциации хранятся в таблице, разбитой по доступным процессорам, чтобы
+// поиск ассоциации не требовал сериализации.
+type udpManager struct {
+	server *Server
+
+	mu           sync.RWMutex
+	associations map[*udpAssociation]struct{}
+	closed       bool
+}
+
+// newUDPManager создаёт управляющий объект UDP-ассоциаций.
+func newUDPManager(s *Server) *udpManager {
+	return &udpManager{
+		server:       s,
+		associations: make(map[*udpAssociation]struct{}),
+	}
+}
+
+// create создаёт новую UDP-ассоциацию для клиента.
+func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16, cfg *config.Config) (*udpAssociation, error) {
+	// Сокет, в который клиент отправляет свои пакеты.
+	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0})
+	if err != nil {
+		return nil, err
+	}
+
+	// Сокет перенаправления доступен по адресу управляющего соединения;
+	// клиенту нужен маршрутизируемый адрес, а не wildcard.
+	relayAddr := netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(clientConn.LocalAddr().(*net.UDPAddr).Port))
+	if local, ok := conn.LocalAddr().(*net.TCPAddr); ok {
+		if ip, ok := netip.AddrFromSlice(local.IP); ok {
+			relayAddr = netip.AddrPortFrom(ip.Unmap(), relayAddr.Port())
+		}
+	}
+
+	assoc := &udpAssociation{
+		manager:    m,
+		clientConn: clientConn,
+		clientAddr: netip.AddrPortFrom(remote, remotePort),
+		relayAddr:  relayAddr,
+		sockets:    make(map[netip.AddrPort]*udpSocket),
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		clientConn.Close()
+		return nil, errors.New("the server is shutting down")
+	}
+	m.associations[assoc] = struct{}{}
+	m.mu.Unlock()
+
+	assoc.start(conn, remote, remotePort, cfg)
+	return assoc, nil
+}
+
+// remove удаляет ассоциацию из управляющего объекта.
+func (m *udpManager) remove(assoc *udpAssociation) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.associations, assoc)
+}
+
+// close останавливает все ассоциации.
+func (m *udpManager) close() {
+	m.mu.Lock()
+	m.closed = true
+	assocs := make([]*udpAssociation, 0, len(m.associations))
+	for assoc := range m.associations {
+		assocs = append(assocs, assoc)
+	}
+	m.mu.Unlock()
+
+	for _, assoc := range assocs {
+		assoc.close()
+	}
+}
+
+// udpSocket — сокет, перенаправляющий пакеты одного назначения.
+//
+// Сокет привязан к назначению, поэтому ответы принимаются только от него.
+type udpSocket struct {
+	conn *net.UDPConn
+	// dst — назначение, к которому подключён сокет.
+	dst netip.AddrPort
+	// last — время последнего использования сокета.
+	last time.Time
+}
+
+// udpAssociation — UDP-ассоциация клиента.
+//
+// Ассоциация хранит по одному сокету на каждое назначение, в которое
+// клиент отправляет пакеты.
+type udpAssociation struct {
+	manager *udpManager
+	// clientConn — сокет, в который клиент отправляет свои пакеты.
+	clientConn *net.UDPConn
+	// clientAddr — адрес, с которого клиент отправляет свои пакеты.
+	clientAddr netip.AddrPort
+	// relayAddr — адрес сокета, в который клиент отправляет свои пакеты.
+	relayAddr netip.AddrPort
+
+	mu sync.Mutex
+	// sockets хранит сокеты назначений.
+	sockets map[netip.AddrPort]*udpSocket
+
+	closed bool
+	done   chan struct{}
+}
+
+// clientEndpoint возвращает адрес, в который клиент должен отправлять
+// свои пакеты.
+func (a *udpAssociation) clientEndpoint() netip.AddrPort {
+	return a.relayAddr
+}
+
+// setClientAddr запоминает адрес, с которого клиент отправляет пакеты.
+func (a *udpAssociation) setClientAddr(addr netip.AddrPort) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.clientAddr = addr
+}
+
+// start запускает перенаправление ассоциации.
+func (a *udpAssociation) start(conn net.Conn, remote netip.Addr, remotePort uint16, cfg *config.Config) {
+	a.done = make(chan struct{})
+
+	go a.readFromClient(remote, remotePort, cfg)
+	go a.expire(cfg)
+}
+
+// readFromClient перенаправляет пакеты клиента к их назначению.
+func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cfg *config.Config) {
+	defer a.close()
+
+	buf := make([]byte, 65535)
+	for {
+		n, from, err := a.clientConn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+
+		// Клиент может использовать только адрес, для которого создана
+		// ассоциация.
+		src, _ := netip.AddrFromSlice(from.IP)
+		src = src.Unmap()
+		if !src.IsUnspecified() && src != remote {
+			continue
+		}
+
+		// Ответы отправляются на адрес, с которого пришли пакеты: клиент
+		// использует собственный порт для UDP-обмена.
+		a.setClientAddr(netip.AddrPortFrom(src, uint16(from.Port)))
+
+		request, err := socks.ParseUDPRequest(buf[:n])
+		if err != nil {
+			a.manager.server.logger.Debug("malformed udp request", "from", from.String(), "error", err.Error())
+			continue
+		}
+
+		socket, err := a.socketFor(request, cfg)
+		if err != nil {
+			a.manager.server.logger.Debug("failed to create the udp socket", "error", err.Error())
+			continue
+		}
+
+		a.manager.server.counters.UDPPacket()
+		a.manager.server.logger.Debug("udp packet", "from", from.String(), "to", request.Dst.String(), "bytes", len(request.Data))
+		// Заголовок запроса не пересылается: назначение ожидает чистую
+		// полезную нагрузку.
+		if _, err := socket.conn.Write(request.Data); err != nil {
+			a.manager.server.logger.Debug("failed to send the udp packet", "error", err.Error())
+			a.removeSocket(request.Dst)
+		}
+	}
+}
+
+// socketFor возвращает сокет назначения, создавая его при необходимости.
+func (a *udpAssociation) socketFor(request *socks.UDPRequest, cfg *config.Config) (*udpSocket, error) {
+	dst := request.Dst
+	if request.DstDomain != "" {
+		// Назначением UDP-запроса должен быть адрес; имя узла
+		// разрешается один раз, и сокет привязывается к результату.
+		resolved, err := resolveUDPAddr(request.DstDomain, request.Dst.Port())
+		if err != nil {
+			return nil, err
+		}
+		dst = resolved
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, errors.New("the association is closed")
+	}
+	if socket, ok := a.sockets[dst]; ok {
+		socket.last = time.Now()
+		a.mu.Unlock()
+		return socket, nil
+	}
+	a.mu.Unlock()
+
+	// Сокет создаётся вне блокировки, чтобы пакеты других назначений не
+	// задерживались.
+	local := &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0}
+	if cfg.UDPConnectDst {
+		local = &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0}
+	}
+	conn, err := net.DialUDP("udp", local, net.UDPAddrFromAddrPort(dst))
+	if err != nil {
+		return nil, err
+	}
+	socket := &udpSocket{conn: conn, dst: dst, last: time.Now()}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		conn.Close()
+		return nil, errors.New("the association is closed")
+	}
+	// За это время сокет могла создать другая горутина.
+	if existing, ok := a.sockets[dst]; ok {
+		a.mu.Unlock()
+		conn.Close()
+		return existing, nil
+	}
+	a.sockets[dst] = socket
+	a.mu.Unlock()
+
+	go a.readFromTarget(socket)
+	return socket, nil
+}
+
+// readFromTarget перенаправляет ответы назначения клиенту.
+func (a *udpAssociation) readFromTarget(socket *udpSocket) {
+	buf := make([]byte, 65535)
+	for {
+		n, err := socket.conn.Read(buf)
+		if err != nil {
+			a.removeSocket(socket.dst)
+			return
+		}
+		socket.last = time.Now()
+
+		// Ответ содержит адрес назначения и отправляется клиенту.
+		reply := socks.BuildUDPRequest(socket.dst, buf[:n])
+		clientUDP := net.UDPAddrFromAddrPort(a.clientAddr)
+		if _, err := a.clientConn.WriteToUDP(reply, clientUDP); err != nil {
+			a.manager.server.logger.Debug("failed to send the udp reply", "to", clientUDP.String(), "error", err.Error())
+			return
+		}
+		a.manager.server.logger.Debug("udp reply", "to", clientUDP.String(), "bytes", len(reply))
+		a.manager.server.counters.UDPPacket()
+	}
+}
+
+// removeSocket удаляет сокет назначения.
+func (a *udpAssociation) removeSocket(dst netip.AddrPort) {
+	a.mu.Lock()
+	socket, ok := a.sockets[dst]
+	delete(a.sockets, dst)
+	a.mu.Unlock()
+	if ok {
+		socket.conn.Close()
+	}
+}
+
+// expire закрывает сокеты, которые долго не использовались.
+func (a *udpAssociation) expire(cfg *config.Config) {
+	idle := cfg.Timeout.IODuration(true)
+	if idle <= 0 {
+		idle = 24 * time.Hour
+	}
+	ticker := time.NewTicker(idle / 2)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-a.done:
+			return
+		case <-ticker.C:
+			cutoff := time.Now().Add(-idle)
+			a.mu.Lock()
+			var expired []*udpSocket
+			for dst, socket := range a.sockets {
+				if socket.last.Before(cutoff) {
+					expired = append(expired, socket)
+					delete(a.sockets, dst)
+				}
+			}
+			a.mu.Unlock()
+			for _, socket := range expired {
+				socket.conn.Close()
+			}
+		}
+	}
+}
+
+// close завершает ассоциацию.
+func (a *udpAssociation) close() {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.closed = true
+	sockets := make([]*udpSocket, 0, len(a.sockets))
+	for _, socket := range a.sockets {
+		sockets = append(sockets, socket)
+	}
+	a.sockets = make(map[netip.AddrPort]*udpSocket)
+	close(a.done)
+	a.mu.Unlock()
+
+	for _, socket := range sockets {
+		socket.conn.Close()
+	}
+	a.clientConn.Close()
+	a.manager.remove(a)
+}
+
+// resolveUDPAddr разрешает имя узла в адрес с портом.
+func resolveUDPAddr(host string, port uint16) (netip.AddrPort, error) {
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return netip.AddrPort{}, err
+	}
+	if len(ips) == 0 {
+		return netip.AddrPort{}, errors.New("no addresses for " + host)
+	}
+	addr, _ := netip.AddrFromSlice(ips[0])
+	return netip.AddrPortFrom(addr.Unmap(), port), nil
+}

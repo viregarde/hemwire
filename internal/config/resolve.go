@@ -1,0 +1,141 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+)
+
+// resolve проверяет конфигурацию и подставляет вычисляемые значения.
+func (c *Config) resolve() error {
+	if len(c.Listen) == 0 {
+		// По умолчанию сервер слушает все адреса узла.
+		c.Listen = []ListenAddress{{Address: "0.0.0.0", Port: 1080}}
+	}
+	for i, la := range c.Listen {
+		if la.Port <= 0 || la.Port > 65535 {
+			return fmt.Errorf("invalid port %d for internal address", la.Port)
+		}
+		if la.Interface != "" {
+			addrs, err := net.InterfaceByName(la.Interface)
+			if err != nil {
+				return fmt.Errorf("interface %q: %w", la.Interface, err)
+			}
+			list, err := addrs.Addrs()
+			if err != nil {
+				return fmt.Errorf("interface %q: %w", la.Interface, err)
+			}
+			found := false
+			for _, a := range list {
+				ipnet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				addr, ok := netip.AddrFromSlice(ipnet.IP)
+				if !ok {
+					continue
+				}
+				addr = addr.Unmap()
+				if la.Protocol == "ipv4" && !addr.Is4() {
+					continue
+				}
+				if la.Protocol == "ipv6" && !addr.Is6() {
+					continue
+				}
+				if !found {
+					c.Listen[i].Address = addr.String()
+					found = true
+				}
+			}
+			if !found {
+				return fmt.Errorf("interface %q has no usable address", la.Interface)
+			}
+		}
+	}
+
+	for _, rule := range c.ClientRules {
+		if err := rule.validate(); err != nil {
+			return fmt.Errorf("line %d: %w", rule.Line, err)
+		}
+	}
+	for _, rule := range c.SocksRules {
+		if err := rule.validate(); err != nil {
+			return fmt.Errorf("line %d: %w", rule.Line, err)
+		}
+	}
+
+	if c.UDPPortLow != 0 && c.UDPPortHigh != 0 && c.UDPPortLow > c.UDPPortHigh {
+		c.UDPPortLow, c.UDPPortHigh = c.UDPPortHigh, c.UDPPortLow
+	}
+	return nil
+}
+
+// validate проверяет непротиворечивость правила.
+func (r *Rule) validate() error {
+	if r.Type == ClientRule {
+		if len(r.Commands) > 0 {
+			return fmt.Errorf("client rules cannot restrict the command")
+		}
+		if len(r.ProxyProtocols) > 0 {
+			return fmt.Errorf("client rules cannot restrict the proxy protocol")
+		}
+		if len(r.Users) > 0 {
+			return fmt.Errorf("client rules cannot restrict the user")
+		}
+	}
+	if r.MaxSessions < 0 {
+		return fmt.Errorf("negative session limit")
+	}
+	if r.Throttle < 0 {
+		return fmt.Errorf("negative throttle")
+	}
+	if r.Throttle > 0 && r.ThrottleInterval <= 0 {
+		return fmt.Errorf("throttle without an interval")
+	}
+	return nil
+}
+
+// InterfaceAddresses возвращает адреса заданного интерфейса.
+func InterfaceAddresses(name string) ([]netip.Addr, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, err
+	}
+	list, err := iface.Addrs()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, a := range list {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ipnet.IP)
+		if !ok {
+			continue
+		}
+		out = append(out, addr.Unmap())
+	}
+	return out, nil
+}
+
+// String возвращает сводку конфигурации.
+func (c *Config) String() string {
+	var b strings.Builder
+	b.WriteString("listen: ")
+	for i, la := range c.Listen {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(la.String())
+	}
+	b.WriteString("\nsocks_auth: ")
+	b.WriteString(strings.Join(c.SocksAuth, " "))
+	b.WriteString("\nclient rules: ")
+	b.WriteString(fmt.Sprint(len(c.ClientRules)))
+	b.WriteString("\nsocks rules: ")
+	b.WriteString(fmt.Sprint(len(c.SocksRules)))
+	return b.String()
+}

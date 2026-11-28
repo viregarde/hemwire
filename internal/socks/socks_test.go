@@ -1,0 +1,213 @@
+package socks
+
+import (
+	"bufio"
+	"bytes"
+	"net/netip"
+	"testing"
+)
+
+func TestReadGreeting(t *testing.T) {
+	data := []byte{0x05, 0x02, 0x00, 0x02}
+	methods, err := ReadGreeting(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadGreeting: %v", err)
+	}
+	if len(methods) != 2 || methods[0] != AuthNone || methods[1] != AuthUsername {
+		t.Errorf("methods = %v, want [none username]", methods)
+	}
+}
+
+func TestReadGreetingBadVersion(t *testing.T) {
+	if _, err := ReadGreeting(bufio.NewReader(bytes.NewReader([]byte{0x04, 0x01, 0x00}))); err == nil {
+		t.Error("expected error for wrong version")
+	}
+}
+
+func TestReadGreetingNoMethods(t *testing.T) {
+	if _, err := ReadGreeting(bufio.NewReader(bytes.NewReader([]byte{0x05, 0x00}))); err == nil {
+		t.Error("expected error for empty method list")
+	}
+}
+
+func TestReadUsernamePassword(t *testing.T) {
+	data := []byte{0x01, 0x05, 'a', 'l', 'i', 'c', 'e', 0x05, 'p', 'a', 's', 's', 'w'}
+	user, pass, err := ReadUsernamePassword(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadUsernamePassword: %v", err)
+	}
+	if user != "alice" {
+		t.Errorf("user = %q, want alice", user)
+	}
+	if pass != "passw" {
+		t.Errorf("password = %q, want passw", pass)
+	}
+}
+
+func TestReadRequestIPv4(t *testing.T) {
+	data := []byte{0x05, 0x01, 0x00, 0x01, 93, 184, 216, 34, 0x00, 0x50}
+	req, err := ReadRequest(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadRequest: %v", err)
+	}
+	if req.Command != CmdConnect {
+		t.Errorf("command = %v, want connect", req.Command)
+	}
+	if req.Target.Addr.String() != "93.184.216.34" {
+		t.Errorf("address = %v", req.Target.Addr)
+	}
+	if req.Target.Port != 80 {
+		t.Errorf("port = %d, want 80", req.Target.Port)
+	}
+}
+
+func TestReadRequestDomain(t *testing.T) {
+	data := append([]byte{0x05, 0x01, 0x00, 0x03, 11}, []byte("example.com")...)
+	data = append(data, 0x01, 0xbb)
+	req, err := ReadRequest(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadRequest: %v", err)
+	}
+	if req.Target.Domain != "example.com" {
+		t.Errorf("domain = %q, want example.com", req.Target.Domain)
+	}
+	if req.Target.Port != 443 {
+		t.Errorf("port = %d, want 443", req.Target.Port)
+	}
+}
+
+func TestReadRequestIPv6(t *testing.T) {
+	data := []byte{0x05, 0x01, 0x00, 0x04}
+	data = append(data, netip.MustParseAddr("2001:db8::1").AsSlice()...)
+	data = append(data, 0x1f, 0x90)
+	req, err := ReadRequest(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadRequest: %v", err)
+	}
+	if req.Target.Addr.String() != "2001:db8::1" {
+		t.Errorf("address = %v", req.Target.Addr)
+	}
+	if req.Target.Port != 8080 {
+		t.Errorf("port = %d, want 8080", req.Target.Port)
+	}
+}
+
+func TestReadRequestUnknownCommand(t *testing.T) {
+	data := []byte{0x05, 0x09, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	if _, err := ReadRequest(bufio.NewReader(bytes.NewReader(data))); err == nil {
+		t.Error("expected error for unknown command")
+	}
+}
+
+func TestWriteReply(t *testing.T) {
+	var buf bytes.Buffer
+	bound := netip.MustParseAddrPort("127.0.0.1:1080")
+	if err := WriteReply(&buf, RepSuccess, bound); err != nil {
+		t.Fatalf("WriteReply: %v", err)
+	}
+	want := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x04, 0x38}
+	if !bytes.Equal(buf.Bytes(), want) {
+		t.Errorf("reply = % x, want % x", buf.Bytes(), want)
+	}
+}
+
+func TestReadRequest4(t *testing.T) {
+	// Адрес следует за портом и предшествует имени пользователя.
+	data := []byte{0x04, 0x01, 0x00, 0x50, 93, 184, 216, 34, 0}
+	req, err := ReadRequest4(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadRequest4: %v", err)
+	}
+	if req.Command != CmdConnect {
+		t.Errorf("command = %v, want connect", req.Command)
+	}
+	if req.Target.Addr.String() != "93.184.216.34" {
+		t.Errorf("address = %v", req.Target.Addr)
+	}
+	if req.Target.Port != 80 {
+		t.Errorf("port = %d, want 80", req.Target.Port)
+	}
+}
+
+func TestReadRequest4a(t *testing.T) {
+	// Запрос SOCKS4a использует адрес 0.0.0.x и содержит имя узла после
+	// имени пользователя.
+	data := []byte{0x04, 0x01, 0x00, 0x50, 0, 0, 0, 1, 0}
+	data = append(data, []byte("example.com")...)
+	data = append(data, 0)
+	req, err := ReadRequest4(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadRequest4: %v", err)
+	}
+	if req.Version != V4a {
+		t.Errorf("version = %v, want 4a", req.Version)
+	}
+	if req.Target.Domain != "example.com" {
+		t.Errorf("domain = %q, want example.com", req.Target.Domain)
+	}
+	if req.Target.Port != 80 {
+		t.Errorf("port = %d, want 80", req.Target.Port)
+	}
+}
+
+func TestReadRequest4WithUser(t *testing.T) {
+	data := []byte{0x04, 0x01, 0x00, 0x50, 93, 184, 216, 34}
+	data = append(data, []byte("alice")...)
+	data = append(data, 0)
+	req, err := ReadRequest4(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadRequest4: %v", err)
+	}
+	if req.User != "alice" {
+		t.Errorf("user = %q, want alice", req.User)
+	}
+}
+
+func TestWriteReply4(t *testing.T) {
+	var buf bytes.Buffer
+	bound := netip.MustParseAddrPort("127.0.0.1:1080")
+	if err := WriteReply4(&buf, RepSuccess, bound); err != nil {
+		t.Fatalf("WriteReply4: %v", err)
+	}
+	want := []byte{0x00, 90, 0x04, 0x38, 127, 0, 0, 1}
+	if !bytes.Equal(buf.Bytes(), want) {
+		t.Errorf("reply = % x, want % x", buf.Bytes(), want)
+	}
+}
+
+func TestParseUDPRequest(t *testing.T) {
+	data := []byte{0, 0, 0, 1, 93, 184, 216, 34, 0x00, 0x50}
+	data = append(data, []byte("payload")...)
+	req, err := ParseUDPRequest(data)
+	if err != nil {
+		t.Fatalf("ParseUDPRequest: %v", err)
+	}
+	if req.Dst.String() != "93.184.216.34:80" {
+		t.Errorf("destination = %v", req.Dst)
+	}
+	if string(req.Data) != "payload" {
+		t.Errorf("payload = %q", req.Data)
+	}
+}
+
+func TestParseUDPRequestFragmented(t *testing.T) {
+	data := []byte{0, 0, 1, 1, 93, 184, 216, 34, 0x00, 0x50}
+	if _, err := ParseUDPRequest(data); err == nil {
+		t.Error("expected error for fragmented request")
+	}
+}
+
+func TestBuildAndParseUDPRequest(t *testing.T) {
+	dst := netip.MustParseAddrPort("[2001:db8::1]:53")
+	built := BuildUDPRequest(dst, []byte("hello"))
+	req, err := ParseUDPRequest(built)
+	if err != nil {
+		t.Fatalf("ParseUDPRequest: %v", err)
+	}
+	if req.Dst != dst {
+		t.Errorf("destination = %v, want %v", req.Dst, dst)
+	}
+	if string(req.Data) != "hello" {
+		t.Errorf("payload = %q, want hello", req.Data)
+	}
+}
