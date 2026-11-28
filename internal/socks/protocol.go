@@ -7,6 +7,7 @@ package socks
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strconv"
 )
@@ -162,7 +163,14 @@ func (t Target) Host() string {
 }
 
 // String возвращает назначение в виде пары «адрес и порт».
+// String возвращает назначение в виде строки.
+//
+// Для назначения, заданного именем узла, выводится имя: адрес неизвестен
+// до разрешения имени.
 func (t Target) String() string {
+	if t.Domain != "" {
+		return net.JoinHostPort(t.Domain, strconv.Itoa(int(t.Port)))
+	}
 	return netip.AddrPortFrom(t.Addr, t.Port).String()
 }
 

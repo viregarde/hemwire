@@ -139,16 +139,16 @@ func commandToConfig(cmd socks.Command) config.Command {
 
 // handleConnect обслуживает запрос CONNECT.
 func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
-	address, err := s.resolveTarget(req.Target)
+	addresses, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		s.logger.Debug("failed to resolve the target", "target", req.Target.String(), "error", err.Error())
 		return
 	}
 
-	target, err := s.dialTarget(address, cfg.Timeout.ConnectDuration())
+	target, err := s.dialTarget(addresses, cfg.Timeout.ConnectDuration())
 	if err != nil {
-		s.logger.Debug("failed to connect to the target", "target", address, "error", err.Error())
+		s.logger.Debug("failed to connect to the target", "target", req.Target.String(), "error", err.Error())
 		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
 		return
 	}
@@ -166,7 +166,7 @@ func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.A
 	// Согласование завершено; с этого момента действует таймаут простоя.
 	_ = conn.SetDeadline(time.Time{})
 
-	s.logger.Info("session established", "client", remote.String(), "target", address, "command", "connect")
+	s.logger.Info("session established", "client", remote.String(), "target", req.Target.String(), "command", "connect")
 
 	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), cfg.Timeout.IODuration(false), s.counters)
 	s.logger.Debug("session ended", "client", remote.String(),
@@ -180,11 +180,12 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 	// серверу. Сам сервер слушает на своём локальном адресе.
 	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
 
-	address, err := s.resolveTarget(req.Target)
+	addresses, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		return
 	}
+	address := addresses[0].String()
 
 	listener, err := s.listenBind(conn)
 	if err != nil {
@@ -263,25 +264,52 @@ func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote ne
 	s.logger.Debug("session ended", "client", remote.String(), "command", "udp associate")
 }
 
-// resolveTarget возвращает адрес назначения запроса.
+// resolveTarget возвращает адреса назначения запроса.
 //
-// Запрос с именем узла разрешается системным преобразователем имён.
-func (s *Server) resolveTarget(target socks.Target) (string, error) {
+// Запрос с именем узла разрешается системным преобразователем имён. Адреса
+// упорядочены: сначала адреса IPv4, затем IPv6. Перебор позволяет установить
+// соединение, даже если первый адрес недоступен: частое дело, когда имя
+// разрешается и в IPv4, и в IPv6, а связности IPv6 нет.
+//
+// Запрос с адресом даёт единственный адрес.
+func (s *Server) resolveTarget(target socks.Target) ([]netip.AddrPort, error) {
 	if target.Domain != "" {
 		host := socks.NormalizeDomain(target.Domain)
 		ips, err := net.LookupIP(host)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if len(ips) == 0 {
-			return "", errors.New("no addresses for " + host)
+			return nil, errors.New("no addresses for " + host)
 		}
-		return net.JoinHostPort(ips[0].String(), fmt.Sprint(target.Port)), nil
+		return orderAddresses(ips, target.Port), nil
 	}
 	if !target.Addr.IsValid() {
-		return "", errors.New("no destination")
+		return nil, errors.New("no destination")
 	}
-	return net.JoinHostPort(target.Addr.String(), fmt.Sprint(target.Port)), nil
+	return []netip.AddrPort{netip.AddrPortFrom(target.Addr, target.Port)}, nil
+}
+
+// orderAddresses упорядочивает адреса: сначала IPv4, затем IPv6.
+//
+// Порядок внутри семейства сохраняется таким, каким его вернул
+// преобразователь имён.
+func orderAddresses(ips []net.IP, port uint16) []netip.AddrPort {
+	out := make([]netip.AddrPort, 0, len(ips))
+	var v6 []netip.AddrPort
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.Is4() {
+			out = append(out, netip.AddrPortFrom(addr, port))
+			continue
+		}
+		v6 = append(v6, netip.AddrPortFrom(addr, port))
+	}
+	return append(out, v6...)
 }
 
 // replyForDialError сопоставляет ошибку установления соединения с ответом

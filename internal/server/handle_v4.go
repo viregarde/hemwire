@@ -65,15 +65,15 @@ func (s *Server) evaluateRequestV4(req *socks.Request, remote netip.Addr, remote
 
 // handleConnectV4 обслуживает запрос CONNECT клиента SOCKS4.
 func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
-	address, err := s.resolveTarget(req.Target)
+	addresses, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply4(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		return
 	}
 
-	target, err := s.dialTarget(address, cfg.Timeout.ConnectDuration())
+	target, err := s.dialTarget(addresses, cfg.Timeout.ConnectDuration())
 	if err != nil {
-		s.logger.Debug("failed to connect to the target", "target", address, "error", err.Error())
+		s.logger.Debug("failed to connect to the target", "target", req.Target.String(), "error", err.Error())
 		_ = socks.WriteReply4(conn, replyForDialError(err), netip.AddrPort{})
 		return
 	}
@@ -88,7 +88,7 @@ func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip
 	defer s.counters.SessionEnd()
 
 	_ = conn.SetDeadline(time.Time{})
-	s.logger.Info("session established", "client", remote.String(), "target", address, "command", "connect")
+	s.logger.Info("session established", "client", remote.String(), "target", req.Target.String(), "command", "connect")
 
 	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), cfg.Timeout.IODuration(false), s.counters)
 	s.logger.Debug("session ended", "client", remote.String(),
@@ -101,11 +101,12 @@ func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Ad
 	// серверу. Сам сервер слушает на своём локальном адресе.
 	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
 
-	address, err := s.resolveTarget(req.Target)
+	addresses, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply4(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		return
 	}
+	address := addresses[0].String()
 
 	listener, err := s.listenBind(conn)
 	if err != nil {

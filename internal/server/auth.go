@@ -83,19 +83,43 @@ func userAllowed(rule *config.Rule, user string) bool {
 // Соединение учитывается в списке активных сессий: при остановке сервера
 // оно закрывается вместе с клиентским, иначе передача данных продолжила бы
 // ждать ответа назначения.
-func (s *Server) dialTarget(address string, timeout time.Duration) (net.Conn, error) {
+func (s *Server) dialTarget(addresses []netip.AddrPort, timeout time.Duration) (net.Conn, error) {
+	if len(addresses) == 0 {
+		return nil, errors.New("no destination")
+	}
+
+	// Предельное время общее для всех попыток: недоступность первого адреса
+	// не должна съедать время, отведённое на остальные.
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for _, address := range addresses {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		conn, err := s.dialAddress(address, remaining)
+		if err == nil {
+			s.trackConn(conn)
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no destination")
+	}
+	return nil, lastErr
+}
+
+// dialAddress устанавливает соединение с одним адресом.
+func (s *Server) dialAddress(address netip.AddrPort, timeout time.Duration) (net.Conn, error) {
 	dialer := net.Dialer{
 		Timeout: timeout,
 	}
-	if local := s.localAddress(address); local != nil {
+	target := net.JoinHostPort(address.Addr().String(), fmt.Sprint(address.Port()))
+	if local := s.localAddress(target); local != nil {
 		dialer.LocalAddr = local
 	}
-	conn, err := dialer.Dial("tcp", address)
-	if err != nil {
-		return nil, err
-	}
-	s.trackConn(conn)
-	return conn, nil
+	return dialer.Dial("tcp", target)
 }
 
 // localAddress возвращает локальный адрес для исходящего соединения или

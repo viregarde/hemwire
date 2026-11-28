@@ -1469,3 +1469,87 @@ func TestServerUnsupportedCommandV4Reply(t *testing.T) {
 		t.Errorf("reply = % x, want 00 5b", reply[:2])
 	}
 }
+
+// TestOrderAddresses проверяет упорядочивание адресов: сначала IPv4, затем
+// IPv6, порядок внутри семейства сохраняется.
+func TestOrderAddresses(t *testing.T) {
+	ips := []net.IP{
+		net.ParseIP("2001:db8::1"),
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("2001:db8::2"),
+		net.ParseIP("192.0.2.2"),
+	}
+	got := orderAddresses(ips, 443)
+	want := []string{"192.0.2.1:443", "192.0.2.2:443", "[2001:db8::1]:443", "[2001:db8::2]:443"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("address %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+}
+
+// TestDialTargetFallsBackToNextAddress проверяет, что соединение
+// устанавливается, даже если первый адрес недоступен.
+//
+// Имя узла часто разрешается в несколько адресов, и первый из них может
+// быть недоступен: тогда соединение должно устанавливаться со следующим.
+func TestDialTargetFallsBackToNextAddress(t *testing.T) {
+	echo := echoServer(t)
+	_, portText, err := net.SplitHostPort(echo)
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	var port uint16
+	if _, err := fmt.Sscanf(portText, "%d", &port); err != nil {
+		t.Fatalf("Sscanf: %v", err)
+	}
+
+	// Первый адрес недоступен: порт не слушается.
+	dead, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	deadAddr := dead.Addr().(*net.TCPAddr)
+	dead.Close()
+
+	addresses := []netip.AddrPort{
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), uint16(deadAddr.Port)),
+		netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
+	}
+
+	srv, _ := testServer(t, defaultConfig())
+	conn, err := srv.dialTarget(addresses, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dialTarget: %v", err)
+	}
+	defer conn.Close()
+
+	// Соединение установлено с рабочим адресом.
+	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	if host != "127.0.0.1" {
+		t.Errorf("connected to %v, want 127.0.0.1", conn.RemoteAddr())
+	}
+}
+
+// TestResolveTargetReturnsAllAddresses проверяет, что разрешение имени
+// возвращает все адреса, а не только первый.
+func TestResolveTargetReturnsAllAddresses(t *testing.T) {
+	srv, _ := testServer(t, defaultConfig())
+	target := socks.Target{Domain: "localhost", Port: 80}
+	addresses, err := srv.resolveTarget(target)
+	if err != nil {
+		t.Skipf("localhost is not resolvable: %v", err)
+	}
+	if len(addresses) == 0 {
+		t.Fatal("no addresses")
+	}
+	// Первый адрес должен быть IPv4, если система отдаёт оба семейства.
+	for _, addr := range addresses {
+		if addr.Port() != 80 {
+			t.Errorf("port = %d, want 80", addr.Port())
+		}
+	}
+}

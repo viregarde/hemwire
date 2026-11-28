@@ -454,6 +454,10 @@ func (a *udpAssociation) close() {
 }
 
 // resolveUDPAddr разрешает имя узла в адрес с портом.
+//
+// Адреса IPv4 предпочтительнее: связность IPv6 встречается реже, а сокет
+// UDP не устанавливает соединение, поэтому недоступность адреса заранее не
+// определить и перебор невозможен.
 func resolveUDPAddr(host string, port uint16) (netip.AddrPort, error) {
 	ips, err := net.LookupIP(host)
 	if err != nil {
@@ -461,6 +465,15 @@ func resolveUDPAddr(host string, port uint16) (netip.AddrPort, error) {
 	}
 	if len(ips) == 0 {
 		return netip.AddrPort{}, errors.New("no addresses for " + host)
+	}
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		if addr = addr.Unmap(); addr.Is4() {
+			return netip.AddrPortFrom(addr, port), nil
+		}
 	}
 	addr, _ := netip.AddrFromSlice(ips[0])
 	return netip.AddrPortFrom(addr.Unmap(), port), nil
