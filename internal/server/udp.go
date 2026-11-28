@@ -35,7 +35,7 @@ func newUDPManager(s *Server) *udpManager {
 }
 
 // create создаёт новую UDP-ассоциацию для клиента.
-func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16, method, user string, cfg *config.Config) (*udpAssociation, error) {
+func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16, expected netip.AddrPort, method, user string, cfg *config.Config) (*udpAssociation, error) {
 	// Сокет, в который клиент отправляет свои пакеты.
 	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0})
 	if err != nil {
@@ -56,6 +56,7 @@ func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16,
 		clientConn: clientConn,
 		clientAddr: netip.AddrPortFrom(remote, remotePort),
 		relayAddr:  relayAddr,
+		expected:   expected,
 		method:     method,
 		user:       user,
 		sockets:    make(map[netip.AddrPort]*udpSocket),
@@ -119,6 +120,12 @@ type udpAssociation struct {
 	clientAddr netip.AddrPort
 	// relayAddr — адрес сокета, в который клиент отправляет свои пакеты.
 	relayAddr netip.AddrPort
+	// expected — адрес и порт, с которых клиент объявил отправлять пакеты.
+	// Нулевой адрес означает, что клиент источник не указал.
+	expected netip.AddrPort
+	// srcAddr — источник пакетов, зафиксированный по первому пакету.
+	// Нулевой адрес означает, что источник ещё не определён.
+	srcAddr netip.AddrPort
 	// method — метод аутентификации сессии.
 	method string
 	// user — имя аутентифицированного пользователя сессии.
@@ -138,11 +145,60 @@ func (a *udpAssociation) clientEndpoint() netip.AddrPort {
 	return a.relayAddr
 }
 
-// setClientAddr запоминает адрес, с которого клиент отправляет пакеты.
-func (a *udpAssociation) setClientAddr(addr netip.AddrPort) {
+// acceptSource сообщает, можно ли принять пакет с указанного источника.
+//
+// Клиент указывает в запросе UDP ASSOCIATE адрес и порт, с которых он будет
+// отправлять пакеты. Пакеты с других адресов отбрасываются. Если клиент
+// источник не указал, адрес и порт запоминаются по первому пакету и далее
+// не меняются.
+func (a *udpAssociation) acceptSource(from netip.AddrPort) bool {
+	a.mu.Lock()
+	expected := a.expected
+	srcAddr := a.srcAddr
+	a.mu.Unlock()
+
+	if expected.Addr().IsValid() && !expected.Addr().IsUnspecified() {
+		// Порт сверяется, только если клиент его указал.
+		if expected.Addr() != from.Addr() {
+			a.rejectSource(from, expected)
+			return false
+		}
+		if expected.Port() != 0 && expected.Port() != from.Port() {
+			a.rejectSource(from, expected)
+			return false
+		}
+		// Ответы отправляются на заявленный клиентом адрес.
+		a.setSource(expected)
+		return true
+	}
+
+	// Источник не указан: он определяется первым пакетом и далее не
+	// меняется, чтобы ответы не уходили постороннему адресу.
+	if srcAddr.Addr().IsValid() && !srcAddr.Addr().IsUnspecified() {
+		if srcAddr != from {
+			a.rejectSource(from, srcAddr)
+			return false
+		}
+		return true
+	}
+	a.setSource(from)
+	return true
+}
+
+// setSource фиксирует источник пакетов и адрес для ответов.
+func (a *udpAssociation) setSource(addr netip.AddrPort) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.srcAddr = addr
 	a.clientAddr = addr
+}
+
+// rejectSource записывает отказ в приёме пакета с чужого источника.
+func (a *udpAssociation) rejectSource(from, expected netip.AddrPort) {
+	a.manager.server.logger.Warn("udp source mismatch",
+		"client", a.clientAddr.Addr().String(),
+		"from", from.String(),
+		"expected", expected.String())
 }
 
 // start запускает перенаправление ассоциации.
@@ -174,7 +230,10 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 
 		// Ответы отправляются на адрес, с которого пришли пакеты: клиент
 		// использует собственный порт для UDP-обмена.
-		a.setClientAddr(netip.AddrPortFrom(src, uint16(from.Port)))
+		fromAddr := netip.AddrPortFrom(src, uint16(from.Port))
+		if !a.acceptSource(fromAddr) {
+			continue
+		}
 
 		request, err := socks.ParseUDPRequest(buf[:n])
 		if err != nil {

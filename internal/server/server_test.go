@@ -1022,3 +1022,166 @@ func TestServerUDPRuleAllowsDestination(t *testing.T) {
 		t.Errorf("payload = %q, want %q", got, "allowed payload")
 	}
 }
+
+// openUDPAssociationWithTarget устанавливает ассоциацию UDP, указывая
+// ожидаемый источник пакетов.
+func openUDPAssociationWithTarget(t *testing.T, proxyAddr string, expected netip.AddrPort) (net.Conn, *bufio.Reader, uint16) {
+	t.Helper()
+	client, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(client)
+	if _, err := client.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("Write greeting: %v", err)
+	}
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	// Запрос UDP ASSOCIATE с указанным источником пакетов. Адрес всегда
+	// задаётся как IPv4, в том числе нулевой.
+	request := []byte{0x05, 0x03, 0x00, 0x01}
+	addr := expected.Addr()
+	if !addr.Is4() {
+		addr = netip.MustParseAddr("0.0.0.0")
+	}
+	v4 := addr.As4()
+	request = append(request, v4[:]...)
+	request = append(request, byte(expected.Port()>>8), byte(expected.Port()))
+	if _, err := client.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+	bound := make([]byte, 6)
+	if _, err := io.ReadFull(reader, bound); err != nil {
+		t.Fatalf("Read bound address: %v", err)
+	}
+	return client, reader, binary.BigEndian.Uint16(bound[4:6])
+}
+
+// TestServerUDPAssociateExpectedSource проверяет, что пакеты принимаются с
+// адреса и порта, указанных в запросе UDP ASSOCIATE.
+func TestServerUDPAssociateExpectedSource(t *testing.T) {
+	echo := udpEchoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	// UDP-сокет клиента: его порт указывается в запросе. Сокет должен
+	// слушать, а не быть подключённым: ответы приходят на этот адрес.
+	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer client.Close()
+	clientPort := uint16(client.LocalAddr().(*net.UDPAddr).Port)
+
+	expected := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), clientPort)
+	_, _, udpPort := openUDPAssociationWithTarget(t, proxyAddr, expected)
+
+	// Пакет отправляется с заявленного порта.
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	header := []byte{0, 0, 0, 1}
+	header = append(header, echo.IP.To4()...)
+	header = append(header, byte(echo.Port>>8), byte(echo.Port))
+	// Пакет отправляется в сокет пересылки с того же сокета, чей порт
+	// заявлен в запросе.
+	if _, err := client.WriteToUDP(append(header, "payload"...),
+		&net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(udpPort)}); err != nil {
+		t.Fatalf("Write UDP: %v", err)
+	}
+
+	buf := make([]byte, 2048)
+	n, err := client.Read(buf)
+	if err != nil {
+		t.Fatalf("Read UDP: %v", err)
+	}
+	if n < 10 {
+		t.Fatalf("reply is too short: %d bytes", n)
+	}
+	if got := string(buf[10:n]); got != "payload" {
+		t.Errorf("payload = %q, want %q", got, "payload")
+	}
+}
+
+// TestServerUDPAssociateWrongSourcePort проверяет, что пакеты с порта,
+// отличного от указанного в запросе, отбрасываются.
+func TestServerUDPAssociateWrongSourcePort(t *testing.T) {
+	echo := udpEchoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	// Заявлен один порт, а пакет отправляется с другого.
+	other, err := net.Dial("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Dial UDP: %v", err)
+	}
+	defer other.Close()
+	otherPort := uint16(other.LocalAddr().(*net.UDPAddr).Port)
+
+	expected := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), otherPort+1)
+	_, _, udpPort := openUDPAssociationWithTarget(t, proxyAddr, expected)
+	_ = udpPort
+
+	conn := sendUDPPacket(t, udpPort, echo, "wrong source")
+	buf := make([]byte, 2048)
+	if _, err := conn.Read(buf); err == nil {
+		t.Error("expected no reply: the source does not match the request")
+	}
+}
+
+// TestServerUDPAssociateSourceFixed проверяет, что при незаданном источнике
+// адрес и порт фиксируются по первому пакету и не меняются.
+func TestServerUDPAssociateSourceFixed(t *testing.T) {
+	echo := udpEchoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	// Запрос без указания источника: нулевой адрес и порт.
+	_, _, udpPort := openUDPAssociationWithTarget(t, proxyAddr, netip.AddrPort{})
+
+	// Первый пакет определяет источник.
+	first, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer first.Close()
+	first.SetDeadline(time.Now().Add(5 * time.Second))
+	header := []byte{0, 0, 0, 1}
+	header = append(header, echo.IP.To4()...)
+	header = append(header, byte(echo.Port>>8), byte(echo.Port))
+	// Пакет отправляется в сокет пересылки, а не напрямую назначению.
+	if _, err := first.WriteToUDP(append(header, "first"...),
+		&net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(udpPort)}); err != nil {
+		t.Fatalf("Write UDP: %v", err)
+	}
+	buf := make([]byte, 2048)
+	n, err := first.Read(buf)
+	if err != nil {
+		t.Fatalf("Read UDP: %v", err)
+	}
+	if got := string(buf[10:n]); got != "first" {
+		t.Errorf("payload = %q, want %q", got, "first")
+	}
+
+	// Пакет с другого порта отбрасывается: источник уже зафиксирован.
+	second, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer second.Close()
+	second.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := second.WriteToUDP(append(header, "second"...),
+		&net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: int(udpPort)}); err != nil {
+		t.Fatalf("Write UDP: %v", err)
+	}
+	if _, err := second.Read(buf); err == nil {
+		t.Error("expected no reply: the source differs from the first packet")
+	}
+}
