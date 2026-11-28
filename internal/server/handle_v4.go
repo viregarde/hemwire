@@ -1,0 +1,134 @@
+package server
+
+import (
+	"bufio"
+	"net"
+	"net/netip"
+	"time"
+
+	"hemwire/internal/config"
+	"hemwire/internal/relay"
+	"hemwire/internal/socks"
+)
+
+// handleV4 обслуживает клиента, говорящего на SOCKS4 или SOCKS4a.
+//
+// У SOCKS4 нет собственной аутентификации: имя пользователя из запроса
+// используется для идентификации клиента, но не проверяется.
+func (s *Server) handleV4(conn net.Conn, reader *bufio.Reader, remote netip.Addr, remotePort uint16, cfg *config.Config) {
+	req, err := socks.ReadRequest4(reader)
+	if err != nil {
+		s.logger.Debug("failed to read the request", "client", remote.String(), "error", err.Error())
+		return
+	}
+
+	// Правила решают, разрешён ли запрос.
+	decision := s.evaluateRequestV4(req, remote, remotePort)
+	if !decision.Allowed {
+		s.counters.RuleBlock()
+		s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
+		_ = socks.WriteReply4(conn, socks.RepNotAllowed, netip.AddrPort{})
+		return
+	}
+
+	switch req.Command {
+	case socks.CmdConnect:
+		s.handleConnectV4(conn, req, remote, cfg)
+	case socks.CmdBind:
+		s.handleBindV4(conn, req, remote, cfg)
+	default:
+		_ = socks.WriteReply4(conn, socks.RepCommandNotSupported, netip.AddrPort{})
+	}
+}
+
+// evaluateRequestV4 оценивает правила socks для запроса SOCKS4.
+func (s *Server) evaluateRequestV4(req *socks.Request, remote netip.Addr, remotePort uint16) decision {
+	info := requestInfo{
+		Src:           remote,
+		SrcPort:       remotePort,
+		Dst:           req.Target.Addr,
+		DstPort:       req.Target.Port,
+		Host:          req.Target.Domain,
+		Command:       commandToConfig(req.Command),
+		Protocol:      config.ProtoTCP,
+		ProxyProtocol: config.SocksV4,
+		Method:        "none",
+	}
+	return s.rules.Load().matchSocks(info)
+}
+
+// handleConnectV4 обслуживает запрос CONNECT клиента SOCKS4.
+func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+	address, err := s.resolveTarget(req.Target)
+	if err != nil {
+		_ = socks.WriteReply4(conn, socks.RepHostUnreachable, netip.AddrPort{})
+		return
+	}
+
+	target, err := s.dialTarget(address, cfg.Timeout.ConnectDuration())
+	if err != nil {
+		s.logger.Debug("failed to connect to the target", "target", address, "error", err.Error())
+		_ = socks.WriteReply4(conn, replyForDialError(err), netip.AddrPort{})
+		return
+	}
+	defer target.Close()
+
+	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPort(target)); err != nil {
+		return
+	}
+
+	s.counters.Session()
+	s.counters.SessionStart()
+	defer s.counters.SessionEnd()
+
+	_ = conn.SetDeadline(time.Time{})
+	s.logger.Info("session established", "client", remote.String(), "target", address, "command", "connect")
+
+	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), cfg.Timeout.IODuration(false), s.counters)
+	s.logger.Debug("session ended", "client", remote.String(),
+		"to_client", result.BytesToClient, "to_target", result.BytesToTarget)
+}
+
+// handleBindV4 обслуживает запрос BIND клиента SOCKS4.
+func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+	address, err := s.resolveTarget(req.Target)
+	if err != nil {
+		_ = socks.WriteReply4(conn, socks.RepHostUnreachable, netip.AddrPort{})
+		return
+	}
+
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		_ = socks.WriteReply4(conn, replyForDialError(err), netip.AddrPort{})
+		return
+	}
+	defer listener.Close()
+
+	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPortFrom(listener.Addr())); err != nil {
+		return
+	}
+
+	s.counters.Session()
+	s.counters.SessionStart()
+	defer s.counters.SessionEnd()
+
+	if timeout := cfg.Timeout.ConnectDuration(); timeout > 0 {
+		_ = listener.(*net.TCPListener).SetDeadline(time.Now().Add(timeout))
+	}
+	peer, err := listener.Accept()
+	if err != nil {
+		return
+	}
+	defer peer.Close()
+
+	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPort(peer)); err != nil {
+		return
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+	s.logger.Info("session established", "client", remote.String(), "target", address, "command", "bind")
+
+	result := relay.Relay(relay.Wrap(conn), relay.Wrap(peer), cfg.Timeout.IODuration(false), s.counters)
+	s.logger.Debug("session ended", "client", remote.String(),
+		"to_client", result.BytesToClient, "to_target", result.BytesToTarget)
+}

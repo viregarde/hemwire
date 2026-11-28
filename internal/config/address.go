@@ -1,0 +1,255 @@
+package config
+
+import (
+	"fmt"
+	"net/netip"
+	"strings"
+)
+
+// AddressKind классифицирует назначение спецификации адреса.
+type AddressKind int
+
+const (
+	// KindAny — соответствует любому адресу.
+	KindAny AddressKind = iota
+	// KindIP — соответствует конкретному IP-адресу.
+	KindIP
+	// KindNetwork — соответствует сети в нотации CIDR.
+	KindNetwork
+	// KindDomain — соответствует домену и всем его поддоменам.
+	KindDomain
+	// KindHost — соответствует одному имени узла.
+	KindHost
+	// KindGeo — соответствует кодам стран или категорий из базы GeoIP.
+	KindGeo
+)
+
+// Address — разобранная спецификация адреса из правила.
+//
+// Один и тот же тип используется для полей «from:» и «to:». Смысл адреса
+// различается для клиентских правил (адрес, на котором сервер принимает
+// соединения) и правил socks (назначение запроса).
+type Address struct {
+	// Kind — вид адреса.
+	Kind AddressKind
+	// Addr заполняется для KindIP.
+	Addr netip.Addr
+	// Prefix заполняется для KindNetwork.
+	Prefix netip.Prefix
+	// Name заполняется для KindDomain и KindHost.
+	Name string
+	// GeoCodes заполняется для KindGeo: коды стран или категорий.
+	GeoCodes []string
+	// Text — исходная спецификация, используется при журналировании.
+	Text string
+}
+
+// AnyAddress — спецификация адреса, соответствующая всему.
+func AnyAddress() Address {
+	return Address{Kind: KindAny, Text: "0.0.0.0/0"}
+}
+
+// ParseAddress разбирает спецификацию адреса.
+//
+// Поддерживаются следующие формы:
+//
+//	0/0, 0.0.0.0/0      любой адрес (IPv4 и IPv6)
+//	192.168.0.1         отдельный адрес IPv4
+//	192.168.0.0/24      сеть IPv4
+//	[::1]               отдельный адрес IPv6
+//	[2001:db8::]/32     сеть IPv6
+//	.example.com        домен и все его поддомены
+//	example.com         отдельное имя узла
+//
+// Имена интерфейсов разрешает вызывающий код, имеющий доступ к сетевым
+// интерфейсам узла.
+func ParseAddress(spec string) (Address, error) {
+	text := strings.TrimSpace(spec)
+	if text == "" {
+		return Address{}, fmt.Errorf("empty address")
+	}
+
+	// «0/0» — каноническая запись для «любого адреса».
+	if text == "0/0" {
+		return Address{Kind: KindAny, Text: text}, nil
+	}
+
+	// Начальная точка обозначает домен и все его поддомены.
+	if strings.HasPrefix(text, ".") {
+		name := strings.ToLower(strings.TrimPrefix(text, "."))
+		if name == "" {
+			return Address{}, fmt.Errorf("empty domain name")
+		}
+		return Address{Kind: KindDomain, Name: name, Text: text}, nil
+	}
+
+	// Сеть в нотации CIDR.
+	if strings.Contains(text, "/") {
+		prefix, err := netip.ParsePrefix(strings.Trim(text, "[]"))
+		if err != nil {
+			return Address{}, fmt.Errorf("invalid network %q: %w", text, err)
+		}
+		prefix = prefix.Masked()
+		// Префикс, покрывающий всё, равнозначен сокращению «0/0» и
+		// соответствует обоим семействам адресов.
+		if prefix.Bits() == 0 {
+			return Address{Kind: KindAny, Text: text}, nil
+		}
+		return Address{Kind: KindNetwork, Prefix: prefix, Text: text}, nil
+	}
+
+	// Отдельный IP-адрес. Адрес может быть записан в квадратных
+	// скобках, как в паре «узел и порт».
+	if addr, err := netip.ParseAddr(strings.Trim(text, "[]")); err == nil {
+		return Address{Kind: KindIP, Addr: addr, Text: text}, nil
+	}
+
+	// Список кодов стран: «RU» или «RU,KZ».
+	if codes, err := ParseGeoCodes(text); err == nil {
+		return Address{Kind: KindGeo, GeoCodes: codes, Text: text}, nil
+	}
+
+	// Всё остальное считается именем узла. Имя, похожее на IP-адрес, но
+	// не разбирающееся, отклоняется, поскольку это почти наверняка
+	// опечатка.
+	if looksLikeIP(text) {
+		return Address{}, fmt.Errorf("invalid IP address %q", text)
+	}
+
+	name := strings.ToLower(text)
+	return Address{Kind: KindHost, Name: name, Text: text}, nil
+}
+
+// ParseGeoCodes разбирает список кодов стран или категорий.
+//
+// Коды записываются через запятую: «RU», «RU,KZ». Регистр не имеет
+// значения: коды приводятся к верхнему регистру.
+func ParseGeoCodes(spec string) ([]string, error) {
+	var out []string
+	for _, field := range strings.Split(spec, ",") {
+		code := strings.ToUpper(strings.TrimSpace(field))
+		if code == "" {
+			return nil, fmt.Errorf("empty country code")
+		}
+		if !isGeoCode(code) {
+			return nil, fmt.Errorf("invalid country code %q", field)
+		}
+		out = append(out, code)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no country codes given")
+	}
+	return out, nil
+}
+
+// isGeoCode сообщает, похож ли код на код страны или категории.
+//
+// Код страны состоит из двух заглавных букв, например «RU». Категории базы
+// записываются прописными буквами, через дефис или подчёркивание:
+// «PRIVATE», «RU-BLOCKED». Строчные буквы не допускаются: имена узлов
+// записываются строчными и должны разбираться как имена.
+func isGeoCode(code string) bool {
+	if len(code) < 2 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasLetter = true
+		case c >= '0' && c <= '9':
+		case c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter
+}
+
+// isAlpha сообщает, является ли символ буквой латинского алфавита.
+func isAlpha(c byte) bool {
+	return c >= 'A' && c <= 'Z'
+}
+
+// looksLikeIP сообщает, подразумевается ли под текстом IP-адрес.
+func looksLikeIP(text string) bool {
+	for _, r := range text {
+		switch {
+		case r >= '0' && r <= '9':
+		case r == '.':
+		case r == ':':
+		case r >= 'a' && r <= 'f':
+		case r >= 'A' && r <= 'F':
+		case r == '%':
+		default:
+			return false
+		}
+	}
+	return strings.ContainsAny(text, ".:")
+}
+
+// Match сообщает, соответствует ли адрес заданному назначению.
+//
+// Назначение — это IP-адрес либо имя узла, если запрос содержал доменное
+// имя.
+func (a Address) Match(addr netip.Addr, host string) bool {
+	switch a.Kind {
+	case KindAny:
+		return true
+	case KindIP:
+		return addr == a.Addr
+	case KindNetwork:
+		if !addr.IsValid() {
+			return false
+		}
+		if a.Prefix.Addr().Is4() != addr.Is4() {
+			return false
+		}
+		return a.Prefix.Contains(addr)
+	case KindDomain:
+		if host == "" {
+			return false
+		}
+		host = strings.ToLower(host)
+		return host == a.Name || strings.HasSuffix(host, "."+a.Name)
+	case KindHost:
+		if host == "" {
+			return false
+		}
+		return strings.ToLower(host) == a.Name
+	default:
+		return false
+	}
+}
+
+// MatchGeo сообщает, соответствует ли адрес кодам стран правила.
+//
+// Для остальных видов адреса результат совпадает с Match: сравнение с
+// базой GeoIP выполняется только для KindGeo.
+func (a Address) MatchGeo(addr netip.Addr, host string, geo *GeoIP) bool {
+	if a.Kind != KindGeo {
+		return a.Match(addr, host)
+	}
+	if geo == nil {
+		return false
+	}
+	code := geo.Lookup(addr)
+	if code == "" {
+		return false
+	}
+	for _, c := range a.GeoCodes {
+		if c == code {
+			return true
+		}
+	}
+	return false
+}
+
+// String возвращает исходную спецификацию.
+func (a Address) String() string {
+	if a.Text == "" {
+		return "?"
+	}
+	return a.Text
+}

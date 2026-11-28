@@ -1,0 +1,302 @@
+// Пакет server реализует SOCKS-сервер hemwire.
+//
+// Сервер принимает соединения клиентов, оценивает правила контроля доступа
+// и перенаправляет данные к запрошенному назначению.
+package server
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"hemwire/internal/auth/htpasswd"
+	"hemwire/internal/config"
+	"hemwire/internal/logging"
+	"hemwire/internal/socks"
+	"hemwire/internal/stats"
+)
+
+// Server — работающий SOCKS-сервер.
+//
+// Конфигурацию сервера можно заменить во время работы, что позволяет
+// перечитать файл конфигурации, не разрывая уже установленные сессии.
+type Server struct {
+	// cfg хранит конфигурацию сервера.
+	cfg atomic.Pointer[config.Config]
+	// rules хранит правила конфигурации.
+	rules atomic.Pointer[ruleSet]
+	// passwords хранит учётные данные конфигурации.
+	passwords atomic.Pointer[htpasswd.File]
+
+	// logger — журнал работы сервера.
+	logger *logging.Logger
+	// counters собирает статистику сервера.
+	counters *stats.Stats
+
+	// listeners — прослушивающие сокеты сервера.
+	listeners *listenerSet
+
+	// ctx отменяется при остановке сервера.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// wg отслеживает работающие сессии.
+	wg sync.WaitGroup
+
+	// sessionSem ограничивает число одновременных сессий.
+	sessionSem chan struct{}
+
+	// udp отслеживает активные UDP-ассоциации.
+	udp *udpManager
+
+	// closed сообщает, был ли сервер закрыт.
+	closed atomic.Bool
+}
+
+// Options — параметры сервера.
+type Options struct {
+	// Config — конфигурация сервера.
+	Config *config.Config
+	// Logger — журнал работы сервера. Если он равен nil, используется
+	// регистратор по умолчанию.
+	Logger *logging.Logger
+	// Workers — число прослушивающих сокетов на каждый адрес. Если
+	// значение равно нулю, используется число процессоров.
+	Workers int
+}
+
+// New создаёт сервер с указанными параметрами.
+//
+// До вызова Serve сервер не слушает ни одного сокета.
+func New(opts Options) (*Server, error) {
+	if opts.Config == nil {
+		return nil, errors.New("no configuration given")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = logging.NewDefault()
+	}
+
+	srv := &Server{
+		logger:     logger,
+		counters:   stats.New(),
+		sessionSem: make(chan struct{}, 1024),
+	}
+	srv.ctx, srv.cancel = context.WithCancel(context.Background())
+
+	if err := srv.applyConfig(opts.Config); err != nil {
+		return nil, err
+	}
+
+	if opts.Workers > 0 {
+		listeners, err := listen(configListenFrom(opts.Config), opts.Workers, opts.Config.ReuseAddr)
+		if err != nil {
+			return nil, err
+		}
+		srv.listeners = listeners
+	} else {
+		srv.listeners = &listenerSet{}
+	}
+
+	srv.udp = newUDPManager(srv)
+	return srv, nil
+}
+
+// applyConfig публикует конфигурацию и относящиеся к ней объекты.
+func (s *Server) applyConfig(cfg *config.Config) error {
+	rules := newRuleSet(cfg)
+
+	passwords, err := s.loadPasswords(cfg)
+	if err != nil {
+		return err
+	}
+
+	s.cfg.Store(cfg)
+	s.rules.Store(rules)
+	s.passwords.Store(passwords)
+	return nil
+}
+
+// loadPasswords загружает учётные данные конфигурации.
+func (s *Server) loadPasswords(cfg *config.Config) (*htpasswd.File, error) {
+	files := cfg.PasswordFiles
+	if len(files) == 0 {
+		return htpasswd.New(), nil
+	}
+	loaded, err := htpasswd.LoadFiles(files)
+	if err != nil {
+		return nil, err
+	}
+	for _, warning := range loaded.Warnings() {
+		s.logger.Warn("htpasswd warning", "file", strings.Join(loaded.Sources(), ","), "warning", warning)
+	}
+	return loaded, nil
+}
+
+// Reload заменяет конфигурацию сервера.
+//
+// Уже установленные сессии это не затрагивает.
+func (s *Server) Reload(cfg *config.Config) error {
+	if err := s.applyConfig(cfg); err != nil {
+		return err
+	}
+	s.logger.Info("configuration reloaded", "path", cfg.Path)
+	return nil
+}
+
+// Config возвращает конфигурацию сервера.
+func (s *Server) Config() *config.Config {
+	return s.cfg.Load()
+}
+
+// Stats возвращает статистику сервера.
+func (s *Server) Stats() *stats.Stats {
+	return s.counters
+}
+
+// Logger возвращает регистратор сервера.
+func (s *Server) Logger() *logging.Logger {
+	return s.logger
+}
+
+// Serve принимает соединения, пока контекст не отменён или сервер не
+// закрыт.
+func (s *Server) Serve(ctx context.Context) error {
+	if len(s.listeners.listeners) == 0 {
+		// Сервер создан без прослушивающих сокетов; вызывающий код должен
+		// добавить их самостоятельно.
+		return errors.New("no listening sockets")
+	}
+
+	for {
+		conn, err := s.listeners.Accept(ctx)
+		if err != nil {
+			if ctx.Err() != nil || s.closed.Load() {
+				return nil
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			s.logger.Error("accept failed", "error", err.Error())
+			continue
+		}
+
+		s.counters.Connection()
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handle(conn)
+		}()
+	}
+}
+
+// Close останавливает сервер и ждёт завершения сессий.
+func (s *Server) Close() error {
+	if s.closed.Swap(true) {
+		return nil
+	}
+	s.cancel()
+	err := s.listeners.Close()
+	s.udp.close()
+	s.wg.Wait()
+	return err
+}
+
+// handle обслуживает одно клиентское соединение.
+func (s *Server) handle(conn net.Conn) {
+	defer conn.Close()
+
+	cfg := s.cfg.Load()
+	remote, _ := netip.AddrFromSlice(conn.RemoteAddr().(*net.TCPAddr).IP)
+	remote = remote.Unmap()
+	local, _ := netip.AddrFromSlice(conn.LocalAddr().(*net.TCPAddr).IP)
+	local = local.Unmap()
+	remotePort := uint16(conn.RemoteAddr().(*net.TCPAddr).Port)
+
+	// Клиентские правила решают, может ли клиент общаться с сервером.
+	decision := s.rules.Load().matchClient(remote, remotePort, local)
+	if !decision.Allowed {
+		s.counters.RuleBlock()
+		s.logger.Debug("client blocked", "client", remote.String(), "rule", ruleDescription(decision.Rule))
+		return
+	}
+	if !s.rules.Load().acquire(decision.Rule) {
+		s.counters.RuleBlock()
+		s.logger.Debug("client rejected by session limit", "client", remote.String())
+		return
+	}
+	defer s.rules.Load().release(decision.Rule)
+
+	// Согласование ограничено по времени, чтобы молчащий клиент не мог
+	// занимать сессию бесконечно.
+	if timeout := cfg.Timeout.NegotiateDuration(); timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+	}
+
+	reader := bufio.NewReaderSize(conn, 8192)
+
+	version, err := peekVersion(reader)
+	if err != nil {
+		s.logger.Debug("failed to read the protocol version", "client", remote.String(), "error", err.Error())
+		return
+	}
+
+	switch version {
+	case socks.Version5:
+		s.handleV5(conn, reader, remote, remotePort, cfg)
+	case socks.Version4:
+		s.handleV4(conn, reader, remote, remotePort, cfg)
+	default:
+		s.logger.Debug("unknown protocol version", "client", remote.String(), "version", version)
+	}
+}
+
+// peekVersion читает первый байт соединения, чтобы определить версию
+// протокола.
+func peekVersion(reader *bufio.Reader) (int, error) {
+	b, err := reader.Peek(1)
+	if err != nil {
+		return 0, err
+	}
+	switch b[0] {
+	case 0x05:
+		return socks.Version5, nil
+	case 0x04:
+		return socks.Version4, nil
+	default:
+		return 0, fmt.Errorf("unknown protocol version %d", b[0])
+	}
+}
+
+// ruleDescription возвращает краткое описание правила.
+func ruleDescription(rule *config.Rule) string {
+	if rule == nil {
+		return "none"
+	}
+	return rule.String()
+}
+
+// acquireSession резервирует место для сессии.
+func (s *Server) acquireSession() bool {
+	select {
+	case s.sessionSem <- struct{}{}:
+		return true
+	case <-s.ctx.Done():
+		return false
+	}
+}
+
+// releaseSession возвращает место сессии.
+func (s *Server) releaseSession() {
+	select {
+	case <-s.sessionSem:
+	default:
+	}
+}

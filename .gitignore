@@ -1,0 +1,23 @@
+# The build artifacts.
+bin/
+*.exe
+*.test
+*.out
+*.dat
+
+# The local configuration and the credentials.
+hemwire.local.yaml
+*.htpasswd
+
+# The local notes of the development.
+TODO.md
+
+# The editor and the operating system files.
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# The rules of the assistant.
+.clinerules/
+example/

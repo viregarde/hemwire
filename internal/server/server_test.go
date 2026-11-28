@@ -1,0 +1,714 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"hemwire/internal/config"
+	"hemwire/internal/logging"
+	"hemwire/internal/socks"
+)
+
+// testServer запускает сервер с указанной конфигурацией.
+func testServer(t *testing.T, cfg *config.Config) (*Server, string) {
+	t.Helper()
+	logger := logging.NewDiscard()
+	srv, err := New(Options{Config: cfg, Logger: logger, Workers: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if len(srv.listeners.listeners) == 0 {
+		// Сервер создан без прослушивающих сокетов; создаём один.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		srv.listeners = &listenerSet{listeners: []net.Listener{ln}}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go srv.Serve(ctx)
+	t.Cleanup(func() {
+		cancel()
+		srv.Close()
+	})
+	return srv, srv.listeners.listeners[0].Addr().String()
+}
+
+// echoServer запускает сервер, возвращающий всё полученное.
+func echoServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				io.Copy(c, c)
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// defaultConfig возвращает конфигурацию, разрешающую всё.
+func defaultConfig() *config.Config {
+	cfg := config.Default()
+	cfg.Listen = []config.ListenAddress{{Address: "127.0.0.1", Port: 0}}
+	cfg.ClientRules = []*config.Rule{
+		{Type: config.ClientRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	cfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	return cfg
+}
+
+func TestServerConnectV5(t *testing.T) {
+	target := echoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+
+	// Приветствие с методом «без аутентификации».
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("Write greeting: %v", err)
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(reader, reply); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+	if reply[0] != 0x05 || reply[1] != 0x00 {
+		t.Fatalf("method selection = % x, want 05 00", reply)
+	}
+
+	// Запрос CONNECT.
+	host, portStr, _ := net.SplitHostPort(target)
+	port := 0
+	fmt.Sscanf(portStr, "%d", &port)
+	request := []byte{0x05, 0x01, 0x00, 0x01}
+	request = append(request, net.ParseIP(host).To4()...)
+	request = append(request, byte(port>>8), byte(port))
+	if _, err := conn.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+	// Читаем адрес, указанный в ответе.
+	switch head[3] {
+	case 0x01:
+		io.ReadFull(reader, make([]byte, 6))
+	case 0x04:
+		io.ReadFull(reader, make([]byte, 18))
+	case 0x03:
+		lenBuf := make([]byte, 1)
+		io.ReadFull(reader, lenBuf)
+		io.ReadFull(reader, make([]byte, int(lenBuf[0])+2))
+	}
+
+	// Данные должны быть перенаправлены.
+	if _, err := conn.Write([]byte("hello proxy")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, 11)
+	if _, err := io.ReadFull(reader, buf); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(buf) != "hello proxy" {
+		t.Errorf("read %q, want %q", buf, "hello proxy")
+	}
+}
+
+func TestServerConnectV5Domain(t *testing.T) {
+	target := echoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	io.ReadFull(reader, make([]byte, 2))
+
+	// Запрос для «localhost».
+	host, portStr, _ := net.SplitHostPort(target)
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+	request := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
+	request = append(request, host...)
+	request = append(request, byte(port>>8), byte(port))
+	conn.Write(request)
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+	switch head[3] {
+	case 0x01:
+		io.ReadFull(reader, make([]byte, 6))
+	case 0x04:
+		io.ReadFull(reader, make([]byte, 18))
+	case 0x03:
+		lenBuf := make([]byte, 1)
+		io.ReadFull(reader, lenBuf)
+		io.ReadFull(reader, make([]byte, int(lenBuf[0])+2))
+	}
+
+	conn.Write([]byte("domain"))
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(reader, buf); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(buf) != "domain" {
+		t.Errorf("read %q, want domain", buf)
+	}
+}
+
+func TestServerConnectV4(t *testing.T) {
+	target := echoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+
+	host, portStr, _ := net.SplitHostPort(target)
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+
+	// Запрос CONNECT протокола SOCKS4.
+	request := []byte{0x04, 0x01, byte(port >> 8), byte(port)}
+	request = append(request, net.ParseIP(host).To4()...)
+	request = append(request, 0x00) // empty user name
+	if _, err := conn.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+
+	reply := make([]byte, 8)
+	if _, err := io.ReadFull(reader, reply); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if reply[1] != 90 {
+		t.Fatalf("reply code = %d, want 90", reply[1])
+	}
+
+	conn.Write([]byte("socks4"))
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(reader, buf); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(buf) != "socks4" {
+		t.Errorf("read %q, want socks4", buf)
+	}
+}
+
+func TestServerConnectV4a(t *testing.T) {
+	target := echoServer(t)
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+
+	_, portStr, _ := net.SplitHostPort(target)
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+
+	// Запрос CONNECT протокола SOCKS4a с именем узла.
+	request := []byte{0x04, 0x01, byte(port >> 8), byte(port), 0, 0, 0, 1}
+	request = append(request, 0x00) // empty user name
+	request = append(request, []byte("localhost")...)
+	request = append(request, 0x00)
+	if _, err := conn.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+
+	reply := make([]byte, 8)
+	if _, err := io.ReadFull(reader, reply); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if reply[1] != 90 {
+		t.Fatalf("reply code = %d, want 90", reply[1])
+	}
+
+	conn.Write([]byte("socks4a"))
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(reader, buf); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(buf) != "socks4a" {
+		t.Errorf("read %q, want socks4a", buf)
+	}
+}
+
+func TestServerBlockedByRule(t *testing.T) {
+	cfg := defaultConfig()
+	// Блокируем все запросы к адресам локальной сети.
+	cfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Block,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	io.ReadFull(reader, make([]byte, 2))
+
+	request := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50}
+	conn.Write(request)
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepNotAllowed) {
+		t.Errorf("reply code = %d, want %d", head[1], socks.RepNotAllowed)
+	}
+}
+
+func TestServerBlockedByClientRule(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ClientRules = []*config.Rule{
+		{Type: config.ClientRule, Action: config.Block,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Соединение закрывается без ответа.
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := reader.Peek(1); err == nil {
+		t.Error("expected the connection to be closed")
+	}
+}
+
+func TestServerUsernameAuthentication(t *testing.T) {
+	dir := t.TempDir()
+	htpasswdPath := filepath.Join(dir, "htpasswd")
+	// Хэш bcrypt пароля «secret».
+	content := "alice:$2y$05$lMXbrIfG1dSbeXwHqFS6S.OrS7M.J79BULT2e3S3NP8inTvDLVKSq\n"
+	if err := os.WriteFile(htpasswdPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.SocksAuth = []string{"username"}
+	cfg.PasswordFiles = []string{htpasswdPath}
+
+	_, proxyAddr := testServer(t, cfg)
+
+	// Учётные данные должны быть приняты.
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	conn.Write([]byte{0x05, 0x02, 0x00, 0x02})
+	reply := make([]byte, 2)
+	io.ReadFull(reader, reply)
+	if reply[1] != 0x02 {
+		t.Fatalf("method selection = % x, want 05 02", reply)
+	}
+
+	auth := []byte{0x01, 0x05}
+	auth = append(auth, []byte("alice")...)
+	auth = append(auth, 0x06)
+	auth = append(auth, []byte("secret")...)
+	conn.Write(auth)
+
+	status := make([]byte, 2)
+	if _, err := io.ReadFull(reader, status); err != nil {
+		t.Fatalf("Read status: %v", err)
+	}
+	if status[1] != 0x00 {
+		t.Fatalf("authentication status = %d, want 0", status[1])
+	}
+	conn.Close()
+
+	// Неверный пароль должен быть отклонён.
+	conn2, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn2.Close()
+	reader2 := bufio.NewReader(conn2)
+	conn2.SetDeadline(time.Now().Add(10 * time.Second))
+
+	conn2.Write([]byte{0x05, 0x02, 0x00, 0x02})
+	if _, err := io.ReadFull(reader2, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	auth = []byte{0x01, 0x05}
+	auth = append(auth, []byte("alice")...)
+	auth = append(auth, 0x06)
+	auth = append(auth, []byte("wrong!")...)
+	conn2.Write(auth)
+
+	status = make([]byte, 2)
+	if _, err := io.ReadFull(reader2, status); err != nil {
+		t.Fatalf("Read status: %v", err)
+	}
+	if status[1] != 0x01 {
+		t.Errorf("authentication status = %d, want 1", status[1])
+	}
+}
+
+func TestServerUDPMultiplex(t *testing.T) {
+	// UDP-сервер, возвращающий эхо.
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer conn.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			conn.WriteToUDP(buf[:n], from)
+		}
+	}()
+
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	client, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(client)
+	client.Write([]byte{0x05, 0x01, 0x00})
+	io.ReadFull(reader, make([]byte, 2))
+
+	// Запрос UDP ASSOCIATE.
+	request := []byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	client.Write(request)
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+	if head[3] != 0x01 {
+		t.Fatalf("address type = %d, want 1", head[3])
+	}
+	bound := make([]byte, 6)
+	if _, err := io.ReadFull(reader, bound); err != nil {
+		t.Fatalf("Read bound address: %v", err)
+	}
+	udpPort := binary.BigEndian.Uint16(bound[4:6])
+
+	// Отправляем пакет через ассоциацию.
+	udpConn, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", udpPort))
+	if err != nil {
+		t.Fatalf("Dial UDP: %v", err)
+	}
+	defer udpConn.Close()
+	udpConn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	dst := conn.LocalAddr().(*net.UDPAddr)
+	dstPort := uint16(dst.Port)
+	payload := []byte("udp payload")
+	header := []byte{0, 0, 0, 1}
+	header = append(header, dst.IP.To4()...)
+	header = append(header, byte(dstPort>>8), byte(dstPort))
+	header = append(header, payload...)
+
+	if _, err := udpConn.Write(header); err != nil {
+		t.Fatalf("Write UDP: %v", err)
+	}
+
+	buf := make([]byte, 2048)
+	n, err := udpConn.Read(buf)
+	if err != nil {
+		t.Fatalf("Read UDP: %v", err)
+	}
+	// Ответ содержит заголовок UDP протокола SOCKS5.
+	if n < 10 {
+		t.Fatalf("reply is too short: %d bytes", n)
+	}
+	// Полезная нагрузка должна в точности совпадать с нагрузкой запроса;
+	// заголовок запроса пересылаться не должен.
+	if got := string(buf[10:n]); got != "udp payload" {
+		t.Errorf("payload = %q, want %q", got, "udp payload")
+	}
+}
+
+func TestServerReload(t *testing.T) {
+	srv, _ := testServer(t, defaultConfig())
+
+	newCfg := defaultConfig()
+	newCfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Block,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	if err := srv.Reload(newCfg); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if srv.Config() != newCfg {
+		t.Error("the configuration was not replaced")
+	}
+}
+
+func TestServerBind(t *testing.T) {
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	client, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(client)
+	client.Write([]byte{0x05, 0x01, 0x00})
+	io.ReadFull(reader, make([]byte, 2))
+
+	// Клиент просит сервер слушать свободный порт.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+
+	request := []byte{0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1}
+	request = append(request, byte(port>>8), byte(port))
+	client.Write(request)
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+	bound := make([]byte, 6)
+	if _, err := io.ReadFull(reader, bound); err != nil {
+		t.Fatalf("Read bound address: %v", err)
+	}
+	listenPort := binary.BigEndian.Uint16(bound[4:6])
+
+	// Удалённая сторона подключается к прослушивающему сокету сервера.
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort))
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		time.Sleep(100 * time.Millisecond)
+		c.Write([]byte("from peer"))
+		time.Sleep(time.Second)
+	}()
+
+	// Второй ответ сообщает клиенту, где находится противоположная
+	// сторона.
+	head2 := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head2); err != nil {
+		t.Fatalf("Read second reply: %v", err)
+	}
+	if head2[1] != 0x00 {
+		t.Fatalf("second reply code = %d, want 0", head2[1])
+	}
+	io.ReadFull(reader, make([]byte, 6))
+
+	// Данные противоположной стороны должны дойти до клиента.
+	buf := make([]byte, 9)
+	if _, err := io.ReadFull(reader, buf); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if string(buf) != "from peer" {
+		t.Errorf("read %q, want %q", buf, "from peer")
+	}
+}
+
+// geoTestDatabase собирает базу GeoIP с заданными сетями.
+//
+// Файл базы записывается во временный каталог, а конфигурация ссылается на
+// него параметром geoip_file.
+func geoTestDatabase(t *testing.T, dir string, code string, nets ...string) string {
+	t.Helper()
+	varint := func(v uint64) []byte {
+		var out []byte
+		for v >= 0x80 {
+			out = append(out, byte(v)|0x80)
+			v >>= 7
+		}
+		return append(out, byte(v))
+	}
+	field := func(num int, value []byte) []byte {
+		out := varint(uint64(num)<<3 | 2)
+		out = append(out, varint(uint64(len(value)))...)
+		return append(out, value...)
+	}
+
+	entry := field(1, []byte(code))
+	for _, net := range nets {
+		addr, bits, _ := strings.Cut(net, "/")
+		var prefixLen int
+		for _, c := range bits {
+			prefixLen = prefixLen*10 + int(c-'0')
+		}
+		raw := netip.MustParseAddr(addr).AsSlice()
+
+		cidr := field(1, raw)
+		cidr = append(cidr, 0x10)
+		cidr = append(cidr, varint(uint64(prefixLen))...)
+
+		entry = append(entry, field(2, cidr)...)
+	}
+	data := field(1, entry)
+
+	path := filepath.Join(dir, "geoip.dat")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return path
+}
+
+// TestServerClientRuleByCountry проверяет фильтрацию клиентов по стране.
+func TestServerClientRuleByCountry(t *testing.T) {
+	dir := t.TempDir()
+	geoPath := geoTestDatabase(t, dir, "TEST", "127.0.0.0/8")
+
+	cfg := defaultConfig()
+	cfg.GeoIPFile = geoPath
+	cfg.Geo = nil
+	geo, err := config.LoadGeoIP(geoPath)
+	if err != nil {
+		t.Fatalf("LoadGeoIP: %v", err)
+	}
+	cfg.Geo = geo
+	cfg.ClientRules = []*config.Rule{
+		{Type: config.ClientRule, Action: config.Pass,
+			From: config.Address{Kind: config.KindGeo, GeoCodes: []string{"TEST"}},
+			To:   config.AnyAddress(), FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Клиент из сети TEST должен быть принят: соединение не закрывается.
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := reader.Peek(2); err != nil {
+		t.Errorf("клиент из страны TEST отклонён: %v", err)
+	}
+}
+
+// TestServerClientRuleByCountryBlocked проверяет блокировку клиента, чья
+// страна не подходит ни под одно правило.
+func TestServerClientRuleByCountryBlocked(t *testing.T) {
+	dir := t.TempDir()
+	geoPath := geoTestDatabase(t, dir, "OTHER", "127.0.0.0/8")
+
+	cfg := defaultConfig()
+	cfg.GeoIPFile = geoPath
+	geo, err := config.LoadGeoIP(geoPath)
+	if err != nil {
+		t.Fatalf("LoadGeoIP: %v", err)
+	}
+	cfg.Geo = geo
+	cfg.ClientRules = []*config.Rule{
+		{Type: config.ClientRule, Action: config.Block,
+			From: config.Address{Kind: config.KindGeo, GeoCodes: []string{"TEST"}},
+			To:   config.AnyAddress(), FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Соединение закрывается без ответа.
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := reader.Peek(1); err == nil {
+		t.Error("expected the connection to be closed")
+	}
+}

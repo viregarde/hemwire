@@ -1,0 +1,382 @@
+package relay
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+// startServer запускает TCP-сервер, выполняющий указанный обработчик для
+// каждого принятого соединения.
+func startServer(t *testing.T, handler func(net.Conn)) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				handler(c)
+			}()
+		}
+	}()
+	return ln.Addr().String(), func() { ln.Close() }
+}
+
+// echoServer запускает сервер, возвращающий всё полученное.
+//
+// Данные отправляются обратно по тому же соединению, поэтому их снова
+// получает противоположная сторона перенаправления.
+func echoServer(t *testing.T) (string, func()) {
+	t.Helper()
+	return startServer(t, func(c net.Conn) {
+		io.Copy(c, c)
+	})
+}
+
+// sourceServer запускает сервер, отправляющий заданные данные каждому
+// подключившемуся клиенту.
+//
+// Данные отправляются с небольшой задержкой, чтобы к моменту их прихода
+// перенаправление уже работало.
+func sourceServer(t *testing.T, payload []byte) (string, func()) {
+	t.Helper()
+	return startServer(t, func(c net.Conn) {
+		time.Sleep(50 * time.Millisecond)
+		c.Write(payload)
+		// Держим соединение открытым, чтобы перенаправление не увидело
+		// конец потока слишком рано.
+		io.Copy(io.Discard, c)
+	})
+}
+
+// recordingServer запускает сервер, записывающий полученные данные.
+//
+// Записанные данные отправляются в канал функции сразу по прибытии.
+func recordingServer(t *testing.T) (string, func(), <-chan []byte) {
+	t.Helper()
+	received := make(chan []byte, 16)
+	addr, stop := startServer(t, func(c net.Conn) {
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				data := make([]byte, n)
+				copy(data, buf[:n])
+				received <- data
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+	return addr, stop, received
+}
+
+// readAll собирает данные из канала, пока не будет получено указанное
+// число байт.
+func readAll(ch <-chan []byte, size int) []byte {
+	out := make([]byte, 0, size)
+	for len(out) < size {
+		data, ok := <-ch
+		if !ok {
+			break
+		}
+		out = append(out, data...)
+	}
+	return out
+}
+
+// TestRelayCopiesDataToTarget проверяет, что данные клиента без изменений
+// доходят до назначения.
+//
+// Клиент записывает данные, эхо-сервер клиента отправляет их обратно, а
+// перенаправление передаёт их назначению.
+func TestRelayCopiesDataToTarget(t *testing.T) {
+	echo, stopEcho := echoServer(t)
+	defer stopEcho()
+	record, stopRecord, received := recordingServer(t)
+	defer stopRecord()
+
+	client, err := net.Dial("tcp", echo)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	target, err := net.Dial("tcp", record)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer target.Close()
+
+	go Relay(Wrap(client), Wrap(target), 0, nil)
+
+	payload := []byte("hello proxy")
+	if _, err := client.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	select {
+	case data := <-received:
+		if !bytes.Equal(data, payload) {
+			t.Errorf("target received %q, want %q", data, payload)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the target did not receive the data")
+	}
+}
+
+// TestRelayCopiesDataToClient проверяет, что данные назначения без
+// изменений доходят до клиента.
+//
+// Сервер-источник отправляет данные назначению, а перенаправление передаёт
+// их клиенту.
+func TestRelayCopiesDataToClient(t *testing.T) {
+	payload := []byte("hello world")
+	source, stopSource := sourceServer(t, payload)
+	defer stopSource()
+
+	// Клиент является противоположной стороной сервера-источника, поэтому
+	// он получает перенаправляемые данные.
+	client, err := net.Dial("tcp", source)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	sink, stopSink := startServer(t, func(c net.Conn) {
+		io.Copy(io.Discard, c)
+	})
+	defer stopSink()
+
+	target, err := net.Dial("tcp", sink)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer target.Close()
+
+	go Relay(Wrap(client), Wrap(target), 0, nil)
+
+	buf := make([]byte, len(payload))
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(client, buf); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if !bytes.Equal(buf, payload) {
+		t.Errorf("client received %q, want %q", buf, payload)
+	}
+}
+
+// TestRelayUsesSplice проверяет передачу между двумя TCP-соединениями,
+// которая на Linux использует splice(2).
+func TestRelayUsesSplice(t *testing.T) {
+	echo, stopEcho := echoServer(t)
+	defer stopEcho()
+	record, stopRecord, received := recordingServer(t)
+	defer stopRecord()
+
+	client, err := net.Dial("tcp", echo)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	target, err := net.Dial("tcp", record)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer target.Close()
+
+	go Relay(Wrap(client), Wrap(target), 0, nil)
+
+	payload := []byte("splice")
+	if _, err := client.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	select {
+	case data := <-received:
+		if !bytes.Equal(data, payload) {
+			t.Errorf("target received %q, want %q", data, payload)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the target did not receive the data")
+	}
+}
+
+// TestRelayPropagatesHalfClose проверяет, что конец потока назначения
+// доходит до клиента.
+func TestRelayPropagatesHalfClose(t *testing.T) {
+	sink, stopSink := startServer(t, func(c net.Conn) {
+		io.Copy(io.Discard, c)
+	})
+	defer stopSink()
+
+	client, err := net.Dial("tcp", sink)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	target, err := net.Dial("tcp", sink)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer target.Close()
+
+	go Relay(Wrap(client), Wrap(target), 0, nil)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// Полузакрываем назначение; перенаправление должно завершить и
+		// сторону клиента.
+		target.(*net.TCPConn).CloseWrite()
+	}()
+
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1)
+	_, err = client.Read(buf)
+	if err != nil && err != io.EOF {
+		t.Fatalf("Read: %v", err)
+	}
+	wg.Wait()
+}
+
+// TestRelayLargeTransfer проверяет передачу большого объёма данных.
+func TestRelayLargeTransfer(t *testing.T) {
+	echo, stopEcho := echoServer(t)
+	defer stopEcho()
+	record, stopRecord, received := recordingServer(t)
+	defer stopRecord()
+
+	client, err := net.Dial("tcp", echo)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	target, err := net.Dial("tcp", record)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer target.Close()
+
+	payload := make([]byte, 1<<20)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+
+	go Relay(Wrap(client), Wrap(target), 0, nil)
+
+	go func() {
+		client.Write(payload)
+	}()
+
+	done := make(chan []byte, 1)
+	go func() {
+		done <- readAll(received, len(payload))
+	}()
+
+	select {
+	case data := <-done:
+		if len(data) != len(payload) {
+			t.Fatalf("target received %d bytes, want %d", len(data), len(payload))
+		}
+		for i := range data {
+			if data[i] != payload[i] {
+				t.Fatalf("payload mismatch at offset %d: got %d, want %d", i, data[i], payload[i])
+			}
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the target did not receive the data")
+	}
+}
+
+// TestRelayCountsBytes проверяет, что число переданных байт сообщается
+// счётчику.
+func TestRelayCountsBytes(t *testing.T) {
+	echo, stopEcho := echoServer(t)
+	defer stopEcho()
+	record, stopRecord, received := recordingServer(t)
+	defer stopRecord()
+
+	client, err := net.Dial("tcp", echo)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	target, err := net.Dial("tcp", record)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer target.Close()
+
+	counter := &testCounter{}
+	go Relay(Wrap(client), Wrap(target), 0, counter)
+
+	payload := []byte("0123456789")
+	if _, err := client.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the target did not receive the data")
+	}
+
+	// Счётчик обновляется по завершении направления, поэтому нужно
+	// дождаться конца потока клиента.
+	client.(*net.TCPConn).CloseWrite()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if counter.inbound() == int64(len(payload)) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := counter.inbound(); got != int64(len(payload)) {
+		t.Errorf("bytes in = %d, want %d", got, len(payload))
+	}
+}
+
+// testCounter подсчитывает байты сессии.
+type testCounter struct {
+	mu  sync.Mutex
+	in  int64
+	out int64
+}
+
+// AddIn учитывает байты, полученные от клиентов.
+func (c *testCounter) AddIn(n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.in += n
+}
+
+// AddOut учитывает байты, отправленные клиентам.
+func (c *testCounter) AddOut(n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.out += n
+}
+
+// inbound возвращает число байт, полученных от клиентов.
+func (c *testCounter) inbound() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.in
+}
