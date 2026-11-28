@@ -224,12 +224,13 @@ func (s *Server) handle(conn net.Conn) {
 	decision := s.rules.Load().matchClient(remote, remotePort, local)
 	if !decision.Allowed {
 		s.counters.RuleBlock()
-		s.logger.Debug("client blocked", "client", remote.String(), "rule", ruleDescription(decision.Rule))
+		s.logger.Warn("client blocked", "client", remote.String(), "rule", ruleDescription(decision.Rule))
 		return
 	}
 	if !s.rules.Load().acquire(decision.Rule) {
 		s.counters.RuleBlock()
-		s.logger.Debug("client rejected by session limit", "client", remote.String())
+		s.logger.Warn("client rejected by session limit", "client", remote.String(),
+			"rule", ruleDescription(decision.Rule))
 		return
 	}
 	defer s.rules.Load().release(decision.Rule)

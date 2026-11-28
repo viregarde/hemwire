@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -22,7 +23,13 @@ import (
 // testServer запускает сервер с указанной конфигурацией.
 func testServer(t *testing.T, cfg *config.Config) (*Server, string) {
 	t.Helper()
-	logger := logging.NewDiscard()
+	return testServerWithLogger(t, cfg, logging.NewDiscard())
+}
+
+// testServerWithLogger запускает сервер с указанной конфигурацией и
+// журналом.
+func testServerWithLogger(t *testing.T, cfg *config.Config, logger *logging.Logger) (*Server, string) {
+	t.Helper()
 	srv, err := New(Options{Config: cfg, Logger: logger, Workers: 1})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -711,4 +718,85 @@ func TestServerClientRuleByCountryBlocked(t *testing.T) {
 	if _, err := reader.Peek(1); err == nil {
 		t.Error("expected the connection to be closed")
 	}
+}
+
+// TestServerClientBlockLoggedAsWarning проверяет, что отказ клиенту по
+// клиентским правилам записывается в журнал с уровнем warning.
+//
+// Уровень info не должен скрывать такие отказы: они показывают, каким
+// клиентам закрыт доступ.
+func TestServerClientBlockLoggedAsWarning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.log")
+	logger, err := logging.New(logging.Options{
+		Level:      logging.LevelInfo,
+		File:       path,
+		FileFormat: logging.FormatJSON,
+	})
+	if err != nil {
+		t.Fatalf("New logger: %v", err)
+	}
+	defer logger.Close()
+
+	cfg := defaultConfig()
+	cfg.ClientRules = []*config.Rule{
+		{Type: config.ClientRule, Action: config.Block,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServerWithLogger(t, cfg, logger)
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Соединение закрывается без ответа.
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := reader.Peek(1); err == nil {
+		t.Error("expected the connection to be closed")
+	}
+
+	// Запись об отказе появляется в журнале с уровнем warning.
+	lines := readLogLines(t, path)
+	found := false
+	for _, line := range lines {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("the record is not valid JSON: %v (%q)", err, line)
+		}
+		if record["msg"] != "client blocked" {
+			continue
+		}
+		found = true
+		if record["level"] != "WARN" {
+			t.Errorf("level = %v, want WARN", record["level"])
+		}
+		client, _ := record["client"].(string)
+		if client == "" {
+			t.Errorf("the record has no client address: %q", line)
+		}
+	}
+	if !found {
+		t.Errorf("the journal has no record about the blocked client: %v", lines)
+	}
+}
+
+// readLogLines возвращает строки файла журнала.
+func readLogLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var out []string
+	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
 }
