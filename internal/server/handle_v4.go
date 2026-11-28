@@ -97,6 +97,17 @@ func (s *Server) handleConnectV4(conn net.Conn, req *socks.Request, remote netip
 
 // handleBindV4 обслуживает запрос BIND клиента SOCKS4.
 func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+	// Предел числа одновременных сессий: при его достижении запрос
+	// отклоняется.
+	if !s.acquireSession() {
+		s.counters.SessionError()
+		s.logger.Warn("session limit reached", "client", remote.String(),
+			"limit", cfg.MaxSessions)
+		_ = socks.WriteReply4(conn, socks.RepFailure, netip.AddrPort{})
+		return
+	}
+	defer s.releaseSession()
+
 	// Адрес и порт из запроса задают сторону, которая подключится к
 	// серверу. Сам сервер слушает на своём локальном адресе.
 	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
@@ -118,6 +129,17 @@ func (s *Server) handleBindV4(conn net.Conn, req *socks.Request, remote netip.Ad
 	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPortFrom(listener.Addr())); err != nil {
 		return
 	}
+
+	// Предел числа одновременных сессий: при его достижении запрос
+	// отклоняется.
+	if !s.acquireSession() {
+		s.counters.SessionError()
+		s.logger.Warn("session limit reached", "client", remote.String(),
+			"limit", cfg.MaxSessions)
+		_ = socks.WriteReply4(conn, socks.RepFailure, netip.AddrPort{})
+		return
+	}
+	defer s.releaseSession()
 
 	s.counters.Session()
 	s.counters.SessionStart()

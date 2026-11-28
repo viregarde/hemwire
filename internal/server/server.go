@@ -57,8 +57,11 @@ type Server struct {
 	// завершились, а не ждали бесконечно.
 	conns map[net.Conn]struct{}
 
-	// sessionSem ограничивает число одновременных сессий.
-	sessionSem chan struct{}
+	// activeSessions — число одновременных сессий.
+	activeSessions atomic.Int64
+	// maxSessions — предел числа одновременных сессий. Ноль означает, что
+	// ограничения нет.
+	maxSessions atomic.Int64
 
 	// udp отслеживает активные UDP-ассоциации.
 	udp *udpManager
@@ -92,10 +95,9 @@ func New(opts Options) (*Server, error) {
 	}
 
 	srv := &Server{
-		logger:     logger,
-		counters:   stats.New(),
-		sessionSem: make(chan struct{}, 1024),
-		conns:      make(map[net.Conn]struct{}),
+		logger:   logger,
+		counters: stats.New(),
+		conns:    make(map[net.Conn]struct{}),
 	}
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
 
@@ -129,6 +131,9 @@ func (s *Server) applyConfig(cfg *config.Config) error {
 	s.cfg.Store(cfg)
 	s.rules.Store(rules)
 	s.passwords.Store(passwords)
+	// Предел сессий применяется сразу: перечитывание конфигурации не
+	// должно оставлять сервер со старым ограничением.
+	s.maxSessions.Store(int64(cfg.MaxSessions))
 	return nil
 }
 
@@ -335,19 +340,29 @@ func ruleDescription(rule *config.Rule) string {
 }
 
 // acquireSession резервирует место для сессии.
+//
+// Возвращает false, если достигнут предел числа одновременных сессий.
+// Предел, равный нулю, означает отсутствие ограничения. Счётчик
+// обновляется сравнением и заменой, поэтому обслуживание сессий не
+// требует блокировок.
 func (s *Server) acquireSession() bool {
-	select {
-	case s.sessionSem <- struct{}{}:
+	limit := s.maxSessions.Load()
+	if limit <= 0 {
+		s.activeSessions.Add(1)
 		return true
-	case <-s.ctx.Done():
-		return false
+	}
+	for {
+		current := s.activeSessions.Load()
+		if current >= limit {
+			return false
+		}
+		if s.activeSessions.CompareAndSwap(current, current+1) {
+			return true
+		}
 	}
 }
 
 // releaseSession возвращает место сессии.
 func (s *Server) releaseSession() {
-	select {
-	case <-s.sessionSem:
-	default:
-	}
+	s.activeSessions.Add(-1)
 }

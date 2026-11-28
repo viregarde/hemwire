@@ -1553,3 +1553,158 @@ func TestResolveTargetReturnsAllAddresses(t *testing.T) {
 		}
 	}
 }
+
+// connectRequest отправляет запрос CONNECT и возвращает код ответа.
+func connectRequest(t *testing.T, proxyAddr, target string) byte {
+	t.Helper()
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("Write greeting: %v", err)
+	}
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	host, portText, err := net.SplitHostPort(target)
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	var port uint16
+	if _, err := fmt.Sscanf(portText, "%d", &port); err != nil {
+		t.Fatalf("Sscanf: %v", err)
+	}
+	ip := net.ParseIP(host).To4()
+	request := []byte{0x05, 0x01, 0x00, 0x01}
+	request = append(request, ip...)
+	request = append(request, byte(port>>8), byte(port))
+	if _, err := conn.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	return head[1]
+}
+
+// TestServerSessionLimit проверяет, что общий предел числа одновременных
+// сессий применяется.
+func TestServerSessionLimit(t *testing.T) {
+	echo := echoServer(t)
+
+	cfg := defaultConfig()
+	cfg.MaxSessions = 1
+	_, proxyAddr := testServer(t, cfg)
+
+	// Первая сессия устанавливается.
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	conn.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+	host, portText, _ := net.SplitHostPort(echo)
+	var port uint16
+	fmt.Sscanf(portText, "%d", &port)
+	ip := net.ParseIP(host).To4()
+	request := []byte{0x05, 0x01, 0x00, 0x01}
+	request = append(request, ip...)
+	request = append(request, byte(port>>8), byte(port))
+	conn.Write(request)
+
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepSuccess) {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+
+	// Вторая сессия отклоняется: предел достигнут.
+	if code := connectRequest(t, proxyAddr, echo); code != byte(socks.RepFailure) {
+		t.Errorf("reply code = %d, want %d", code, socks.RepFailure)
+	}
+}
+
+// TestServerSessionLimitUnlimited проверяет, что нулевой предел не
+// ограничивает число сессий.
+func TestServerSessionLimitUnlimited(t *testing.T) {
+	echo := echoServer(t)
+
+	cfg := defaultConfig()
+	cfg.MaxSessions = 0
+	_, proxyAddr := testServer(t, cfg)
+
+	// Несколько сессий подряд устанавливаются.
+	for i := 0; i < 3; i++ {
+		if code := connectRequest(t, proxyAddr, echo); code != byte(socks.RepSuccess) {
+			t.Fatalf("session %d: reply code = %d, want 0", i, code)
+		}
+	}
+}
+
+// TestServerSessionLimitReload проверяет, что предел применяется при
+// перечитывании конфигурации.
+func TestServerSessionLimitReload(t *testing.T) {
+	echo := echoServer(t)
+
+	cfg := defaultConfig()
+	srv, proxyAddr := testServer(t, cfg)
+
+	// Сначала предела нет: сессии устанавливаются.
+	if code := connectRequest(t, proxyAddr, echo); code != byte(socks.RepSuccess) {
+		t.Fatalf("reply code = %d, want 0", code)
+	}
+
+	// Предел вводится перечитыванием конфигурации. Сессия, удерживаемая
+	// соединением, занимает единственное место.
+	held, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer held.Close()
+	held.SetDeadline(time.Now().Add(10 * time.Second))
+	heldReader := bufio.NewReader(held)
+	held.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(heldReader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+	host, portText, _ := net.SplitHostPort(echo)
+	var port uint16
+	fmt.Sscanf(portText, "%d", &port)
+	ip := net.ParseIP(host).To4()
+	request := []byte{0x05, 0x01, 0x00, 0x01}
+	request = append(request, ip...)
+	request = append(request, byte(port>>8), byte(port))
+	held.Write(request)
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(heldReader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepSuccess) {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+
+	newCfg := defaultConfig()
+	newCfg.MaxSessions = 1
+	if err := srv.Reload(newCfg); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if code := connectRequest(t, proxyAddr, echo); code != byte(socks.RepFailure) {
+		t.Errorf("reply code = %d, want %d", code, socks.RepFailure)
+	}
+}

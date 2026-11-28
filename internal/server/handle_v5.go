@@ -139,6 +139,17 @@ func commandToConfig(cmd socks.Command) config.Command {
 
 // handleConnect обслуживает запрос CONNECT.
 func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.Addr, cfg *config.Config) {
+	// Предел числа одновременных сессий: при его достижении запрос
+	// отклоняется.
+	if !s.acquireSession() {
+		s.counters.SessionError()
+		s.logger.Warn("session limit reached", "client", remote.String(),
+			"limit", cfg.MaxSessions)
+		_ = socks.WriteReply(conn, socks.RepFailure, netip.AddrPort{})
+		return
+	}
+	defer s.releaseSession()
+
 	addresses, err := s.resolveTarget(req.Target)
 	if err != nil {
 		_ = socks.WriteReply(conn, socks.RepHostUnreachable, netip.AddrPort{})
@@ -200,6 +211,17 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 		return
 	}
 
+	// Предел числа одновременных сессий: при его достижении запрос
+	// отклоняется.
+	if !s.acquireSession() {
+		s.counters.SessionError()
+		s.logger.Warn("session limit reached", "client", remote.String(),
+			"limit", cfg.MaxSessions)
+		_ = socks.WriteReply(conn, socks.RepFailure, netip.AddrPort{})
+		return
+	}
+	defer s.releaseSession()
+
 	s.counters.Session()
 	s.counters.SessionStart()
 	defer s.counters.SessionEnd()
@@ -231,6 +253,17 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 
 // handleUDPAssociate обслуживает запрос UDP ASSOCIATE.
 func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote netip.Addr, remotePort uint16, method, user string, cfg *config.Config) {
+	// Предел числа одновременных сессий: при его достижении запрос
+	// отклоняется.
+	if !s.acquireSession() {
+		s.counters.SessionError()
+		s.logger.Warn("session limit reached", "client", remote.String(),
+			"limit", cfg.MaxSessions)
+		_ = socks.WriteReply(conn, socks.RepFailure, netip.AddrPort{})
+		return
+	}
+	defer s.releaseSession()
+
 	// Клиент указывает в запросе адрес и порт, с которых будет отправлять
 	// пакеты. Пустой адрес означает, что источник неизвестен.
 	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
@@ -246,6 +279,17 @@ func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote ne
 	if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
 		return
 	}
+
+	// Предел числа одновременных сессий: при его достижении запрос
+	// отклоняется.
+	if !s.acquireSession() {
+		s.counters.SessionError()
+		s.logger.Warn("session limit reached", "client", remote.String(),
+			"limit", cfg.MaxSessions)
+		_ = socks.WriteReply(conn, socks.RepFailure, netip.AddrPort{})
+		return
+	}
+	defer s.releaseSession()
 
 	s.counters.Session()
 	s.counters.SessionStart()
