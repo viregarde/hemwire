@@ -206,6 +206,39 @@ func TestWriteReply4(t *testing.T) {
 	}
 }
 
+func TestWriteReply4Codes(t *testing.T) {
+	bound := netip.MustParseAddrPort("127.0.0.1:1080")
+
+	// Успешный ответ обозначается кодом 90.
+	var buf bytes.Buffer
+	if err := WriteReply4(&buf, RepSuccess, bound); err != nil {
+		t.Fatalf("WriteReply4: %v", err)
+	}
+	if got := buf.Bytes()[1]; got != 90 {
+		t.Errorf("code = %d, want 90", got)
+	}
+
+	// Любой отказ и любая неудача обозначаются кодом 91: коды 92 и 93
+	// зарезервированы за отказами, связанными со службой ident.
+	for _, reply := range []Reply{
+		RepFailure,
+		RepNotAllowed,
+		RepConnectionRefused,
+		RepNetworkUnreachable,
+		RepHostUnreachable,
+		RepCommandNotSupported,
+		RepAddressNotSupported,
+	} {
+		buf.Reset()
+		if err := WriteReply4(&buf, reply, bound); err != nil {
+			t.Fatalf("WriteReply4: %v", err)
+		}
+		if got := buf.Bytes()[1]; got != 91 {
+			t.Errorf("reply %v: code = %d, want 91", reply, got)
+		}
+	}
+}
+
 func TestParseUDPRequest(t *testing.T) {
 	data := []byte{0, 0, 0, 1, 93, 184, 216, 34, 0x00, 0x50}
 	data = append(data, []byte("payload")...)

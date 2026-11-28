@@ -99,18 +99,16 @@ func readNullTerminated(r *bufio.Reader) (string, error) {
 // Ответ содержит адрес локального конца соединения, как того требует
 // протокол.
 func WriteReply4(w io.Writer, reply Reply, bound netip.AddrPort) error {
-	status := byte(90)
-	switch reply {
-	case RepSuccess:
+	// Спецификация SOCKS4 определяет коды: 90 — запрос разрешён, 91 —
+	// запрос отклонён или не выполнен, 92 — сервер не смог обратиться к
+	// службе ident клиента, 93 — клиент и ident сообщили разные
+	// идентификаторы.
+	//
+	// Служба ident не используется, поэтому коды 92 и 93 не применяются:
+	// любой отказ и любая неудача обозначаются кодом 91.
+	status := byte(91)
+	if reply == RepSuccess {
 		status = 90
-	case RepNotAllowed, RepFailure:
-		status = 91
-	case RepConnectionRefused:
-		status = 92
-	case RepNetworkUnreachable, RepHostUnreachable:
-		status = 93
-	default:
-		status = 91
 	}
 
 	buf := make([]byte, 0, 8)

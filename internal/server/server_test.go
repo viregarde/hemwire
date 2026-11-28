@@ -1708,3 +1708,42 @@ func TestServerSessionLimitReload(t *testing.T) {
 		t.Errorf("reply code = %d, want %d", code, socks.RepFailure)
 	}
 }
+
+// TestServerConnectV4RefusedReply проверяет код ответа при неудачном
+// соединении с назначением в SOCKS4.
+//
+// Спецификация SOCKS4 предусматривает код 91 для любого отказа и любой
+// неудачи: коды 92 и 93 зарезервированы за отказами, связанными со службой
+// ident, которая не используется.
+func TestServerConnectV4RefusedReply(t *testing.T) {
+	_, proxyAddr := testServer(t, defaultConfig())
+
+	// Порт, который не слушается.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	// Запрос CONNECT SOCKS4 к закрытому порту.
+	request := []byte{0x04, 0x01, byte(port >> 8), byte(port), 127, 0, 0, 1, 0}
+	if _, err := conn.Write(request); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+
+	reply := make([]byte, 8)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if reply[1] != 91 {
+		t.Errorf("reply code = %d, want 91", reply[1])
+	}
+}
