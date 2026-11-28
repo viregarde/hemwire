@@ -82,7 +82,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 	case socks.CmdBind:
 		s.handleBind(conn, req, remote, cfg)
 	case socks.CmdUDPAssociate:
-		s.handleUDPAssociate(conn, req, remote, remotePort, cfg)
+		s.handleUDPAssociate(conn, req, remote, remotePort, method, user, cfg)
 	default:
 		_ = socks.WriteReply(conn, socks.RepCommandNotSupported, netip.AddrPort{})
 	}
@@ -213,8 +213,8 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 }
 
 // handleUDPAssociate обслуживает запрос UDP ASSOCIATE.
-func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote netip.Addr, remotePort uint16, cfg *config.Config) {
-	association, err := s.udp.create(conn, remote, remotePort, cfg)
+func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote netip.Addr, remotePort uint16, method, user string, cfg *config.Config) {
+	association, err := s.udp.create(conn, remote, remotePort, method, user, cfg)
 	if err != nil {
 		s.logger.Debug("failed to create a UDP association", "client", remote.String(), "error", err.Error())
 		_ = socks.WriteReply(conn, socks.RepFailure, netip.AddrPort{})

@@ -11,6 +11,9 @@ import (
 	"hemwire/internal/socks"
 )
 
+// errUDPDenied — назначение пакета запрещено правилами.
+var errUDPDenied = errors.New("the destination is not allowed by the ruleset")
+
 // udpManager управляет UDP-ассоциациями сервера.
 //
 // Ассоциации хранятся в таблице, разбитой по доступным процессорам, чтобы
@@ -32,7 +35,7 @@ func newUDPManager(s *Server) *udpManager {
 }
 
 // create создаёт новую UDP-ассоциацию для клиента.
-func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16, cfg *config.Config) (*udpAssociation, error) {
+func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16, method, user string, cfg *config.Config) (*udpAssociation, error) {
 	// Сокет, в который клиент отправляет свои пакеты.
 	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0})
 	if err != nil {
@@ -53,6 +56,8 @@ func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16,
 		clientConn: clientConn,
 		clientAddr: netip.AddrPortFrom(remote, remotePort),
 		relayAddr:  relayAddr,
+		method:     method,
+		user:       user,
 		sockets:    make(map[netip.AddrPort]*udpSocket),
 	}
 
@@ -114,6 +119,10 @@ type udpAssociation struct {
 	clientAddr netip.AddrPort
 	// relayAddr — адрес сокета, в который клиент отправляет свои пакеты.
 	relayAddr netip.AddrPort
+	// method — метод аутентификации сессии.
+	method string
+	// user — имя аутентифицированного пользователя сессии.
+	user string
 
 	mu sync.Mutex
 	// sockets хранит сокеты назначений.
@@ -191,6 +200,11 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 }
 
 // socketFor возвращает сокет назначения, создавая его при необходимости.
+//
+// Назначение каждого пакета проверяется по правилам socks: правило,
+// запрещающее доступ к некоторым адресам, действует и на трафик внутри
+// ассоциации. Проверка выполняется для каждого пакета, чтобы новые правила
+// применялись к уже открытым ассоциациям.
 func (a *udpAssociation) socketFor(request *socks.UDPRequest, cfg *config.Config) (*udpSocket, error) {
 	dst := request.Dst
 	if request.DstDomain != "" {
@@ -201,6 +215,10 @@ func (a *udpAssociation) socketFor(request *socks.UDPRequest, cfg *config.Config
 			return nil, err
 		}
 		dst = resolved
+	}
+
+	if !a.allowed(dst, request.DstDomain) {
+		return nil, errUDPDenied
 	}
 
 	a.mu.Lock()
@@ -244,6 +262,31 @@ func (a *udpAssociation) socketFor(request *socks.UDPRequest, cfg *config.Config
 
 	go a.readFromTarget(socket)
 	return socket, nil
+}
+
+// allowed сообщает, разрешают ли правила socks трафик к назначению.
+func (a *udpAssociation) allowed(dst netip.AddrPort, domain string) bool {
+	info := requestInfo{
+		Src:           a.clientAddr.Addr(),
+		SrcPort:       a.clientAddr.Port(),
+		Dst:           dst.Addr(),
+		DstPort:       dst.Port(),
+		Host:          domain,
+		Command:       config.CmdUDPReply,
+		Protocol:      config.ProtoUDP,
+		ProxyProtocol: config.SocksV5,
+		Method:        a.method,
+		User:          a.user,
+	}
+	decision := a.manager.server.rules.Load().matchSocks(info)
+	if !decision.Allowed {
+		a.manager.server.counters.RuleBlock()
+		a.manager.server.logger.Warn("udp packet blocked",
+			"client", a.clientAddr.Addr().String(),
+			"target", dst.String(),
+			"rule", ruleDescription(decision.Rule))
+	}
+	return decision.Allowed
 }
 
 // readFromTarget перенаправляет ответы назначения клиенту.

@@ -883,3 +883,142 @@ func atoiPort(text string) int {
 	}
 	return port
 }
+
+// udpEchoServer запускает UDP-сервер, возвращающий эхо, и возвращает его
+// адрес.
+func udpEchoServer(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			conn.WriteToUDP(buf[:n], from)
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr)
+}
+
+// openUDPAssociation устанавливает ассоциацию UDP и возвращает адрес сокета,
+// в который клиент отправляет пакеты.
+func openUDPAssociation(t *testing.T, proxyAddr string) (net.Conn, *bufio.Reader, uint16) {
+	t.Helper()
+	client, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+
+	reader := bufio.NewReader(client)
+	if _, err := client.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("Write greeting: %v", err)
+	}
+	if _, err := io.ReadFull(reader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+
+	// Запрос UDP ASSOCIATE.
+	if _, err := client.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatalf("Write request: %v", err)
+	}
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(reader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+	bound := make([]byte, 6)
+	if _, err := io.ReadFull(reader, bound); err != nil {
+		t.Fatalf("Read bound address: %v", err)
+	}
+	return client, reader, binary.BigEndian.Uint16(bound[4:6])
+}
+
+// sendUDPPacket отправляет пакет через ассоциацию к заданному назначению.
+func sendUDPPacket(t *testing.T, udpPort uint16, dst *net.UDPAddr, payload string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", udpPort))
+	if err != nil {
+		t.Fatalf("Dial UDP: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	header := []byte{0, 0, 0, 1}
+	header = append(header, dst.IP.To4()...)
+	header = append(header, byte(dst.Port>>8), byte(dst.Port))
+	header = append(header, payload...)
+	if _, err := conn.Write(header); err != nil {
+		t.Fatalf("Write UDP: %v", err)
+	}
+	return conn
+}
+
+// TestServerUDPRuleBlocksDestination проверяет, что правила socks
+// применяются к назначениям пакетов внутри ассоциации.
+//
+// Правило, запрещающее доступ к локальной сети, должно действовать и на
+// трафик UDP: иначе ограничение обходится через ассоциацию.
+func TestServerUDPRuleBlocksDestination(t *testing.T) {
+	echo := udpEchoServer(t)
+
+	local, err := config.ParseAddress("127.0.0.0/8")
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+
+	cfg := defaultConfig()
+	cfg.SocksRules = []*config.Rule{
+		// Трафик к локальной сети запрещён.
+		{Type: config.SocksRule, Action: config.Block,
+			From: config.AnyAddress(), To: local,
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+		// Остальное разрешено.
+		{Type: config.SocksRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	_, _, udpPort := openUDPAssociation(t, proxyAddr)
+	conn := sendUDPPacket(t, udpPort, echo, "blocked payload")
+
+	// Ответа нет: пакет отброшен по правилам.
+	buf := make([]byte, 2048)
+	if _, err := conn.Read(buf); err == nil {
+		t.Error("expected no reply: the packet must be blocked by the ruleset")
+	}
+}
+
+// TestServerUDPRuleAllowsDestination проверяет, что разрешающее правило не
+// ломает передачу данных.
+func TestServerUDPRuleAllowsDestination(t *testing.T) {
+	echo := udpEchoServer(t)
+
+	cfg := defaultConfig()
+	_, proxyAddr := testServer(t, cfg)
+
+	_, _, udpPort := openUDPAssociation(t, proxyAddr)
+	conn := sendUDPPacket(t, udpPort, echo, "allowed payload")
+
+	buf := make([]byte, 2048)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("Read UDP: %v", err)
+	}
+	if n < 10 {
+		t.Fatalf("reply is too short: %d bytes", n)
+	}
+	if got := string(buf[10:n]); got != "allowed payload" {
+		t.Errorf("payload = %q, want %q", got, "allowed payload")
+	}
+}
