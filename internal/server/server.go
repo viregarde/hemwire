@@ -276,19 +276,25 @@ func (s *Server) handle(conn net.Conn) {
 	s.trackConn(conn)
 	defer s.untrackConn(conn)
 
-	decision := s.rules.Load().matchClient(remote, remotePort, local)
+	// Снимок правил используется и для оценки, и для резервирования места:
+	// после перечитывания конфигурации счётчики относятся к прежним
+	// правилам, и освобождать место нужно в них же.
+	rules := s.rules.Load()
+
+	// Клиентские правила решают, может ли клиент общаться с сервером.
+	decision := rules.matchClient(remote, remotePort, local)
 	if !decision.Allowed {
 		s.counters.RuleBlock()
 		s.logger.Warn("client blocked", "client", remote.String(), "rule", ruleDescription(decision.Rule))
 		return
 	}
-	if !s.rules.Load().acquire(decision.Rule) {
+	if !rules.acquire(decision.Rule) {
 		s.counters.RuleBlock()
 		s.logger.Warn("client rejected by session limit", "client", remote.String(),
 			"rule", ruleDescription(decision.Rule))
 		return
 	}
-	defer s.rules.Load().release(decision.Rule)
+	defer rules.release(decision.Rule)
 
 	// Согласование ограничено по времени, чтобы молчащий клиент не мог
 	// занимать сессию бесконечно.

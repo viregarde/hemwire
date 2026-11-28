@@ -76,6 +76,18 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		return
 	}
 
+	// Пределы правила socks: число одновременных сессий и частоту их
+	// установления. Правило резервирует место на время сессии.
+	rules := s.rules.Load()
+	if !rules.acquire(decision.Rule) {
+		s.counters.RuleBlock()
+		s.logger.Warn("request rejected by session limit", "client", remote.String(),
+			"rule", ruleDescription(decision.Rule))
+		_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+		return
+	}
+	defer rules.release(decision.Rule)
+
 	switch req.Command {
 	case socks.CmdConnect:
 		s.handleConnect(conn, req, remote, cfg)

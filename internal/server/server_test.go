@@ -1747,3 +1747,74 @@ func TestServerConnectV4RefusedReply(t *testing.T) {
 		t.Errorf("reply code = %d, want 91", reply[1])
 	}
 }
+
+// TestServerSocksRuleSessionLimit проверяет, что предел числа сессий
+// правила socks действует.
+func TestServerSocksRuleSessionLimit(t *testing.T) {
+	echo := echoServer(t)
+
+	cfg := defaultConfig()
+	cfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			MaxSessions: 1},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	// Первая сессия устанавливается и удерживается.
+	held, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer held.Close()
+	held.SetDeadline(time.Now().Add(10 * time.Second))
+	heldReader := bufio.NewReader(held)
+	held.Write([]byte{0x05, 0x01, 0x00})
+	if _, err := io.ReadFull(heldReader, make([]byte, 2)); err != nil {
+		t.Fatalf("Read method selection: %v", err)
+	}
+	host, portText, _ := net.SplitHostPort(echo)
+	var port uint16
+	fmt.Sscanf(portText, "%d", &port)
+	ip := net.ParseIP(host).To4()
+	request := []byte{0x05, 0x01, 0x00, 0x01}
+	request = append(request, ip...)
+	request = append(request, byte(port>>8), byte(port))
+	held.Write(request)
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(heldReader, head); err != nil {
+		t.Fatalf("Read reply: %v", err)
+	}
+	if head[1] != byte(socks.RepSuccess) {
+		t.Fatalf("reply code = %d, want 0", head[1])
+	}
+
+	// Вторая сессия отклоняется: предел правила достигнут.
+	if code := connectRequest(t, proxyAddr, echo); code != byte(socks.RepNotAllowed) {
+		t.Errorf("reply code = %d, want %d", code, socks.RepNotAllowed)
+	}
+}
+
+// TestServerSocksRuleThrottle проверяет, что ограничение частоты сессий
+// правила socks действует.
+func TestServerSocksRuleThrottle(t *testing.T) {
+	echo := echoServer(t)
+
+	cfg := defaultConfig()
+	cfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			Throttle: 1, ThrottleInterval: 60},
+	}
+	_, proxyAddr := testServer(t, cfg)
+
+	// Первый запрос проходит, второй отклоняется.
+	if code := connectRequest(t, proxyAddr, echo); code != byte(socks.RepSuccess) {
+		t.Fatalf("reply code = %d, want 0", code)
+	}
+	if code := connectRequest(t, proxyAddr, echo); code != byte(socks.RepNotAllowed) {
+		t.Errorf("reply code = %d, want %d", code, socks.RepNotAllowed)
+	}
+}

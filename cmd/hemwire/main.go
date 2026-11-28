@@ -20,7 +20,7 @@ import (
 )
 
 // version — версия сервера.
-const version = "1.4.1"
+const version = "1.5.0"
 
 // options — параметры командной строки сервера.
 type options struct {
