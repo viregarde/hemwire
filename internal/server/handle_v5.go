@@ -284,7 +284,7 @@ func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote ne
 	// Клиент указывает в запросе адрес и порт, с которых будет отправлять
 	// пакеты. Пустой адрес означает, что источник неизвестен.
 	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
-	association, err := s.udp.create(conn, remote, remotePort, expected, method, user, cfg)
+	association, err := s.udp.create(conn, remote, remotePort, expected, method, user, rule, cfg)
 	if err != nil {
 		s.logger.Debug("failed to create a UDP association", "client", remote.String(), "error", err.Error())
 		_ = socks.WriteReply(conn, socks.RepFailure, netip.AddrPort{})

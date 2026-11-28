@@ -35,7 +35,7 @@ func newUDPManager(s *Server) *udpManager {
 }
 
 // create создаёт новую UDP-ассоциацию для клиента.
-func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16, expected netip.AddrPort, method, user string, cfg *config.Config) (*udpAssociation, error) {
+func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16, expected netip.AddrPort, method, user string, rule *config.Rule, cfg *config.Config) (*udpAssociation, error) {
 	// Сокет, в который клиент отправляет свои пакеты.
 	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0})
 	if err != nil {
@@ -60,6 +60,7 @@ func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16,
 		frag:       newUDPReassembler(),
 		method:     method,
 		user:       user,
+		rule:       rule,
 		sockets:    make(map[netip.AddrPort]*udpSocket),
 	}
 
@@ -133,6 +134,9 @@ type udpAssociation struct {
 	method string
 	// user — имя аутентифицированного пользователя сессии.
 	user string
+	// rule — правило, по которому создана ассоциация. Оно задаёт таймаут
+	// простоя ассоциации.
+	rule *config.Rule
 
 	mu sync.Mutex
 	// sockets хранит сокеты назначений.
@@ -146,6 +150,16 @@ type udpAssociation struct {
 // свои пакеты.
 func (a *udpAssociation) clientEndpoint() netip.AddrPort {
 	return a.relayAddr
+}
+
+// clientAddress возвращает адрес клиента.
+//
+// Адрес меняется при определении источника пакетов, поэтому он читается
+// под блокировкой.
+func (a *udpAssociation) clientAddress() netip.AddrPort {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.clientAddr
 }
 
 // acceptSource сообщает, можно ли принять пакет с указанного источника.
@@ -199,7 +213,7 @@ func (a *udpAssociation) setSource(addr netip.AddrPort) {
 // rejectSource записывает отказ в приёме пакета с чужого источника.
 func (a *udpAssociation) rejectSource(from, expected netip.AddrPort) {
 	a.manager.server.logger.Warn("udp source mismatch",
-		"client", a.clientAddr.Addr().String(),
+		"client", a.clientAddress().Addr().String(),
 		"from", from.String(),
 		"expected", expected.String())
 }
@@ -339,9 +353,10 @@ func (a *udpAssociation) socketFor(request *socks.UDPRequest, cfg *config.Config
 
 // allowed сообщает, разрешают ли правила socks трафик к назначению.
 func (a *udpAssociation) allowed(dst netip.AddrPort, domain string) bool {
+	clientAddr := a.clientAddress()
 	info := requestInfo{
-		Src:           a.clientAddr.Addr(),
-		SrcPort:       a.clientAddr.Port(),
+		Src:           clientAddr.Addr(),
+		SrcPort:       clientAddr.Port(),
 		Dst:           dst.Addr(),
 		DstPort:       dst.Port(),
 		Host:          domain,
@@ -355,7 +370,7 @@ func (a *udpAssociation) allowed(dst netip.AddrPort, domain string) bool {
 	if !decision.Allowed {
 		a.manager.server.counters.RuleBlock()
 		a.manager.server.logger.Warn("udp packet blocked",
-			"client", a.clientAddr.Addr().String(),
+			"client", clientAddr.Addr().String(),
 			"target", dst.String(),
 			"rule", ruleDescription(decision.Rule))
 	}
@@ -371,11 +386,15 @@ func (a *udpAssociation) readFromTarget(socket *udpSocket) {
 			a.removeSocket(socket.dst)
 			return
 		}
+		// Время последнего использования обновляется под блокировкой:
+		// его читает горутина, удаляющая неиспользуемые сокеты.
+		a.mu.Lock()
 		socket.last = time.Now()
+		a.mu.Unlock()
 
 		// Ответ содержит адрес назначения и отправляется клиенту.
 		reply := socks.BuildUDPRequest(socket.dst, buf[:n])
-		clientUDP := net.UDPAddrFromAddrPort(a.clientAddr)
+		clientUDP := net.UDPAddrFromAddrPort(a.clientAddress())
 		if _, err := a.clientConn.WriteToUDP(reply, clientUDP); err != nil {
 			a.manager.server.logger.Debug("failed to send the udp reply", "to", clientUDP.String(), "error", err.Error())
 			return
@@ -397,8 +416,11 @@ func (a *udpAssociation) removeSocket(dst netip.AddrPort) {
 }
 
 // expire закрывает сокеты, которые долго не использовались.
+//
+// Таймаут простоя задаёт правило ассоциации, а при его отсутствии — общий
+// параметр timeouts.io_udp.
 func (a *udpAssociation) expire(cfg *config.Config) {
-	idle := cfg.Timeout.IODuration(true)
+	idle := ioTimeout(a.rule, cfg, true)
 	if idle <= 0 {
 		idle = 24 * time.Hour
 	}

@@ -2036,3 +2036,69 @@ func TestServerIdleTimeout(t *testing.T) {
 		t.Errorf("the session was closed after %v, want about 1s", elapsed)
 	}
 }
+
+// TestServerUDPRuleTimeoutIO проверяет, что таймаут простоя правила действует
+// и на сокеты UDP-ассоциации.
+//
+// Общий таймаут простоя UDP не задан: сокет назначения живёт, пока им
+// пользуются. Правило с timeout_io ограничивает время его жизни.
+func TestServerUDPRuleTimeoutIO(t *testing.T) {
+	echo := udpEchoServer(t)
+
+	cfg := defaultConfig()
+	cfg.Timeout.IO = 0
+	cfg.Timeout.IOUDP = 0
+	cfg.SocksRules = []*config.Rule{
+		{Type: config.SocksRule, Action: config.Pass,
+			From: config.AnyAddress(), To: config.AnyAddress(),
+			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			TimeoutIO: 1},
+	}
+	srv, proxyAddr := testServer(t, cfg)
+
+	_, _, udpPort := openUDPAssociation(t, proxyAddr)
+	conn := sendUDPPacket(t, udpPort, echo, "ping")
+	defer conn.Close()
+
+	// Пакет доходит до назначения и возвращается: обмен работает.
+	buf := make([]byte, 2048)
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	request, err := socks.ParseUDPRequest(buf[:n])
+	if err != nil {
+		t.Fatalf("ParseUDPRequest: %v", err)
+	}
+	if string(request.Data) != "ping" {
+		t.Fatalf("payload = %q, want %q", request.Data, "ping")
+	}
+
+	// Сокет назначения закрывается по таймауту простоя правила.
+	start := time.Now()
+	for time.Since(start) < 15*time.Second {
+		if udpDestinationCount(srv) == 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if udpDestinationCount(srv) != 0 {
+		t.Error("the destination socket is still alive after the timeout")
+	}
+}
+
+// udpDestinationCount возвращает число сокетов назначений во всех
+// ассоциациях сервера.
+func udpDestinationCount(srv *Server) int {
+	srv.udp.mu.RLock()
+	defer srv.udp.mu.RUnlock()
+
+	count := 0
+	for assoc := range srv.udp.associations {
+		assoc.mu.Lock()
+		count += len(assoc.sockets)
+		assoc.mu.Unlock()
+	}
+	return count
+}
