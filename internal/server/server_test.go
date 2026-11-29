@@ -251,6 +251,34 @@ func TestServerConnectV4(t *testing.T) {
 	}
 }
 
+func TestSOCKS4RequiresGlobalNone(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.SocksAuth = []string{"username"}
+	srv, proxy := testServer(t, cfg)
+	resolver := &staticResolver{addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}
+	srv.resolver = resolver
+	for _, cmd := range []socks.Command{socks.CmdConnect, socks.CmdBind} {
+		conn, err := net.Dial("tcp", proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		req := append([]byte{4, byte(cmd), 0, 80, 0, 0, 0, 1, 0}, "target.example\x00"...)
+		if _, err := conn.Write(req); err != nil {
+			t.Fatal(err)
+		}
+		var reply [8]byte
+		if _, err := io.ReadFull(conn, reply[:]); err != nil || reply[1] != 91 {
+			t.Fatalf("%s: reply %v, err %v", cmd, reply, err)
+		}
+	}
+	srv.Close()
+	if resolver.calls != 0 {
+		t.Fatalf("denied requests performed %d DNS lookups", resolver.calls)
+	}
+}
+
 func TestServerConnectV4a(t *testing.T) {
 	target := echoServer(t)
 	_, proxyAddr := testServer(t, defaultConfig())
@@ -993,6 +1021,7 @@ func TestServerRulePasswordFileOverridesGlobal(t *testing.T) {
 		{Type: config.SocksRule, Action: config.Pass,
 			From: config.AnyAddress(), To: config.AnyAddress(),
 			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			Commands:      []config.Command{config.CmdConnect},
 			PasswordFiles: []string{rulePath}},
 	}
 	_, proxyAddr := testServer(t, cfg)
@@ -1026,6 +1055,7 @@ func TestServerRulePasswordFileOnly(t *testing.T) {
 		{Type: config.SocksRule, Action: config.Pass,
 			From: config.AnyAddress(), To: config.AnyAddress(),
 			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			Commands:      []config.Command{config.CmdConnect},
 			PasswordFiles: []string{rulePath}},
 	}
 	_, proxyAddr := testServer(t, cfg)
@@ -1042,6 +1072,8 @@ func TestServerRulePasswordFileGlobalFallback(t *testing.T) {
 	dir := t.TempDir()
 	globalPath := filepath.Join(dir, "global")
 	writeHtpasswd(t, globalPath, map[string]string{"carol": "global-secret"})
+	privatePath := filepath.Join(dir, "private")
+	writeHtpasswd(t, privatePath, map[string]string{"carol": "private-secret"})
 
 	_, port := echoServerPort(t)
 
@@ -1053,11 +1085,52 @@ func TestServerRulePasswordFileGlobalFallback(t *testing.T) {
 			From: config.AnyAddress(), To: config.AnyAddress(),
 			FromPort: config.AnyPort(), ToPort: config.AnyPort()},
 	}
+	private := *cfg.SocksRules[0]
+	private.Commands = []config.Command{config.CmdBind}
+	private.PasswordFiles = []string{privatePath}
+	cfg.SocksRules = append([]*config.Rule{&private}, cfg.SocksRules...)
 	_, proxyAddr := testServer(t, cfg)
 
 	code := connectRequestWithAuth(t, proxyAddr, "carol", "global-secret", port)
 	if code != byte(socks.RepSuccess) {
 		t.Errorf("reply code = %d, want %d", code, socks.RepSuccess)
+	}
+	// Первичное согласование успешно, но правило CONNECT использует
+	// только общий файл; пароль от BIND не должен подойти.
+	if code := connectRequestWithAuth(t, proxyAddr, "carol", "private-secret", port); code != byte(socks.RepNotAllowed) {
+		t.Errorf("private password for global rule: code = %d", code)
+	}
+}
+
+func TestAnonymousRequestWithRulePasswordFile(t *testing.T) {
+	cfg := defaultConfig()
+	path := filepath.Join(t.TempDir(), "private")
+	writeHtpasswd(t, path, map[string]string{"alice": "secret"})
+	protected := *cfg.SocksRules[0]
+	protected.PasswordFiles = []string{path}
+	protected.Commands = []config.Command{config.CmdConnect, config.CmdBind, config.CmdUDPAssociate}
+	cfg.SocksRules = append([]*config.Rule{&protected}, cfg.SocksRules...)
+	srv, addr := testServer(t, cfg)
+	if code := connectRequest(t, addr, echoServer(t)); code != byte(socks.RepNotAllowed) {
+		t.Errorf("anonymous CONNECT: code = %d", code)
+	}
+	for _, cmd := range []socks.Command{socks.CmdBind, socks.CmdUDPAssociate} {
+		conn := sendAnonymousRequest(t, addr, cmd, netip.AddrPort{})
+		var head [4]byte
+		if _, err := io.ReadFull(conn, head[:]); err != nil {
+			t.Fatal(err)
+		}
+		if head[1] != byte(socks.RepNotAllowed) {
+			t.Errorf("anonymous %s: code = %d", cmd, head[1])
+		}
+	}
+	state := srv.state.Load()
+	for _, cmd := range []config.Command{config.CmdConnect, config.CmdBind} {
+		info := requestInfo{Src: netip.MustParseAddr("127.0.0.1"), Method: "none", Command: cmd, ProxyProtocol: config.SocksV4, Protocol: config.ProtoTCP}
+		d := state.rules.matchSocksAddress(info, info.Src)
+		if d.Allowed || d.Rule != &protected {
+			t.Errorf("anonymous SOCKS4 %s: wrong policy decision %+v", cmd, d)
+		}
 	}
 }
 
@@ -1073,6 +1146,7 @@ func TestServerRulePasswordFileMissing(t *testing.T) {
 		{Type: config.SocksRule, Action: config.Pass,
 			From: config.AnyAddress(), To: config.AnyAddress(),
 			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			Commands:      []config.Command{config.CmdConnect},
 			PasswordFiles: []string{filepath.Join(t.TempDir(), "missing")}},
 	}
 	if _, err := New(Options{Config: cfg, Logger: logging.NewDiscard()}); err == nil {
@@ -1263,6 +1337,11 @@ func TestServerConnectPayloadSizes(t *testing.T) {
 // может быть отклонён по пределу числа сессий.
 func sendBindRequest(t *testing.T, proxyAddr string, expected netip.AddrPort) net.Conn {
 	t.Helper()
+	return sendAnonymousRequest(t, proxyAddr, socks.CmdBind, expected)
+}
+
+func sendAnonymousRequest(t *testing.T, proxyAddr string, cmd socks.Command, expected netip.AddrPort) net.Conn {
+	t.Helper()
 	conn, err := net.Dial("tcp", proxyAddr)
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
@@ -1283,7 +1362,7 @@ func sendBindRequest(t *testing.T, proxyAddr string, expected netip.AddrPort) ne
 		addr = netip.MustParseAddr("0.0.0.0")
 	}
 	v4 := addr.As4()
-	request := []byte{0x05, 0x02, 0x00, 0x01}
+	request := []byte{0x05, byte(cmd), 0x00, 0x01}
 	request = append(request, v4[:]...)
 	request = append(request, byte(expected.Port()>>8), byte(expected.Port()))
 	if _, err := conn.Write(request); err != nil {
@@ -1657,6 +1736,7 @@ func TestServerRulePasswordFileEmptyPassword(t *testing.T) {
 		{Type: config.SocksRule, Action: config.Pass,
 			From: config.AnyAddress(), To: config.AnyAddress(),
 			FromPort: config.AnyPort(), ToPort: config.AnyPort(),
+			Commands:      []config.Command{config.CmdConnect},
 			PasswordFiles: []string{rulePath}},
 	}
 	_, proxyAddr := testServer(t, cfg)
@@ -1845,7 +1925,22 @@ func TestServerReload(t *testing.T) {
 		t.Error("the configuration was not replaced")
 	}
 	previous := srv.state.Load()
+	changed := defaultConfig()
+	changed.Listen[0].Port = 1081
+	if err := srv.Reload(changed); err == nil || !strings.Contains(err.Error(), "restart") || srv.state.Load() != previous {
+		t.Fatalf("changed listener did not reject the entire reload: %v", err)
+	}
+	invalid := defaultConfig()
+	path := filepath.Join(t.TempDir(), "bad.htpasswd")
+	if err := os.WriteFile(path, []byte("carol:{SHA}AA==\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	invalid.PasswordFiles = []string{path}
+	if err := srv.Reload(invalid); err == nil || srv.state.Load() != previous {
+		t.Fatal("malformed password hash replaced the active snapshot")
+	}
 	bad := defaultConfig()
+	bad.SocksRules[0].Commands = []config.Command{config.CmdConnect}
 	bad.SocksRules[0].PasswordFiles = []string{t.TempDir() + "/missing"}
 	if err := srv.Reload(bad); err == nil || srv.state.Load() != previous {
 		t.Fatal("failed credential reload must retain the previous snapshot")
@@ -1921,7 +2016,12 @@ func TestServerBind(t *testing.T) {
 	if head2[1] != 0x00 {
 		t.Fatalf("second reply code = %d, want 0", head2[1])
 	}
-	io.ReadFull(reader, make([]byte, 6))
+	if _, err := io.ReadFull(reader, bound); err != nil {
+		t.Fatalf("Read peer address: %v", err)
+	}
+	if !net.IP(bound[:4]).Equal(net.IPv4(127, 0, 0, 1)) || int(binary.BigEndian.Uint16(bound[4:])) != port {
+		t.Errorf("second reply endpoint = %v:%d, want 127.0.0.1:%d", net.IP(bound[:4]), binary.BigEndian.Uint16(bound[4:]), port)
+	}
 
 	// Данные противоположной стороны должны дойти до клиента.
 	buf := make([]byte, 9)
@@ -2398,6 +2498,15 @@ func openUDPAssociationWithTarget(t *testing.T, proxyAddr string, expected netip
 // TestServerUDPAssociateExpectedSource проверяет, что пакеты принимаются с
 // адреса и порта, указанных в запросе UDP ASSOCIATE.
 func TestServerUDPAssociateExpectedSource(t *testing.T) {
+	for _, portKnown := range []bool{true, false} {
+		t.Run(fmt.Sprintf("portKnown=%v", portKnown), func(t *testing.T) {
+			testUDPAssociateExpectedSource(t, portKnown)
+		})
+	}
+}
+
+func testUDPAssociateExpectedSource(t *testing.T, portKnown bool) {
+	t.Helper()
 	echo := udpEchoServer(t)
 	_, proxyAddr := testServer(t, defaultConfig())
 
@@ -2409,6 +2518,9 @@ func TestServerUDPAssociateExpectedSource(t *testing.T) {
 	}
 	defer client.Close()
 	clientPort := uint16(client.LocalAddr().(*net.UDPAddr).Port)
+	if !portKnown {
+		clientPort = 0
+	}
 
 	expected := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), clientPort)
 	_, _, udpPort := openUDPAssociationWithTarget(t, proxyAddr, expected)

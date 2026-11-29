@@ -44,6 +44,9 @@ func (c *Config) resolve() error {
 					continue
 				}
 				if !found {
+					if addr.Is6() && addr.IsLinkLocalUnicast() {
+						addr = addr.WithZone(la.Interface)
+					}
 					c.Listen[i].Address = addr.String()
 					found = true
 				}
@@ -88,6 +91,9 @@ func (c *Config) resolve() error {
 
 // validate проверяет непротиворечивость правила.
 func (r *Rule) validate() error {
+	if err := r.ValidateReplyPolicy(); err != nil {
+		return err
+	}
 	if r.Type == ClientRule {
 		if len(r.Commands) > 0 {
 			return fmt.Errorf("client rules cannot restrict the command")
@@ -107,6 +113,20 @@ func (r *Rule) validate() error {
 	}
 	if r.Throttle > 0 && r.ThrottleInterval <= 0 {
 		return fmt.Errorf("throttle without an interval")
+	}
+	return nil
+}
+
+// ValidateReplyPolicy отклоняет ограничения, которые сервер не может
+// применить после согласования. Используется и для программной конфигурации.
+func (r *Rule) ValidateReplyPolicy() error {
+	for _, cmd := range r.Commands {
+		if cmd == CmdBindReply {
+			return fmt.Errorf("command bindreply is not supported")
+		}
+	}
+	if r.Type == SocksRule && len(r.PasswordFiles) > 0 && r.MatchesCommand(CmdUDPReply) && r.MatchesProtocol(ProtoUDP) && r.MatchesProxyProtocol(SocksV5) {
+		return fmt.Errorf("password_files cannot be enforced for udpreply: restrict command or protocol")
 	}
 	return nil
 }

@@ -241,23 +241,14 @@ func (a *udpAssociation) acceptSource(from netip.AddrPort) bool {
 	// обычный IPv4-адрес обозначают один и тот же источник.
 	from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 
-	if expected.Addr().IsValid() && !expected.Addr().IsUnspecified() {
-		// Порт сверяется, только если клиент его указал.
-		if expected.Addr().Unmap() != from.Addr() {
-			a.rejectSource(from, expected)
-			return false
-		}
-		if expected.Port() != 0 && expected.Port() != from.Port() {
-			a.rejectSource(from, expected)
-			return false
-		}
-		// Ответы отправляются на заявленный клиентом адрес.
-		a.setSource(expected)
-		return true
+	ip := expected.Addr().Unmap()
+	if (ip.IsValid() && !ip.IsUnspecified() && ip != from.Addr()) ||
+		(expected.Port() != 0 && expected.Port() != from.Port()) {
+		a.rejectSource(from, expected)
+		return false
 	}
 
-	// Источник не указан: он определяется первым пакетом и далее не
-	// меняется, чтобы ответы не уходили постороннему адресу.
+	// После первого принятого пакета известны обе части адреса.
 	if srcAddr.Addr().IsValid() && !srcAddr.Addr().IsUnspecified() {
 		if srcAddr != from {
 			a.rejectSource(from, srcAddr)

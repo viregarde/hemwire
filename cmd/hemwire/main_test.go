@@ -34,7 +34,7 @@ func TestCheckConfigCredentials(t *testing.T) {
 		global, rule string
 		ok           bool
 	}{{missing, pass, false}, {pass, missing, false}, {pass, pass, true}} {
-		text := fmt.Sprintf("listen:\n  - address: 127.0.0.1\n    port: %d\nlog:\n  file: %s.log\npassword_files: [%s]\nsocks_rules:\n  - action: pass\n    from: 0.0.0.0/0\n    to: 0.0.0.0/0\n    password_files: [%s]\n", ln.Addr().(*net.TCPAddr).Port, path, tc.global, tc.rule)
+		text := fmt.Sprintf("listen:\n  - address: 127.0.0.1\n    port: %d\nlog:\n  file: %s.log\npassword_files: [%s]\nsocks_rules:\n  - action: pass\n    from: 0.0.0.0/0\n    to: 0.0.0.0/0\n    command: [connect]\n    password_files: [%s]\n", ln.Addr().(*net.TCPAddr).Port, path, tc.global, tc.rule)
 		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 )
 
@@ -122,6 +123,15 @@ func (r rawListen) compile() (ListenAddress, error) {
 	if la.Protocol != "" && la.Protocol != "ipv4" && la.Protocol != "ipv6" {
 		return la, fmt.Errorf("invalid protocol %q", r.Protocol)
 	}
+	if addr, err := netip.ParseAddr(la.Address); err == nil {
+		addr = addr.Unmap()
+		if (la.Protocol == "ipv4" && !addr.Is4()) || (la.Protocol == "ipv6" && !addr.Is6()) {
+			return la, fmt.Errorf("address %s is incompatible with %s", addr, la.Protocol)
+		}
+		la.Address = addr.String()
+	} else {
+		la.Interface = la.Address
+	}
 	return la, nil
 }
 
@@ -196,11 +206,16 @@ func (r rawTimeouts) apply(t *Timeout) {
 	}
 	if r.IO != nil {
 		t.IO = *r.IO
+		// Если задан общий таймаут, наследуем его вместо встроенного
+		// суточного таймаута UDP, пока нет отдельной настройки протокола.
+		t.IOUDP = 0
 	}
 	if r.IOTCP != nil {
+		t.ioTCPSet = true
 		t.IOTCP = *r.IOTCP
 	}
 	if r.IOUDP != nil {
+		t.ioUDPSet = true
 		t.IOUDP = *r.IOUDP
 	}
 	if r.TCPFinWait != nil {

@@ -47,6 +47,9 @@ func checkAPR1(hash string) error {
 	if idx == 0 {
 		return errors.New("htpasswd: malformed APR1 hash: empty salt")
 	}
+	if idx > 8 {
+		return errors.New("htpasswd: malformed APR1 hash: salt exceeds 8 characters")
+	}
 	digest := rest[idx+1:]
 	if len(digest) != 22 {
 		return fmt.Errorf("htpasswd: malformed APR1 hash: digest has %d characters, want 22", len(digest))

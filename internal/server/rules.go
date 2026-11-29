@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/netip"
+	"reflect"
 	"sync"
 
 	"hemwire/internal/config"
@@ -32,11 +33,14 @@ type ruleSet struct {
 	// geo — база GeoIP, по которой определяется страна клиента.
 	geo *config.GeoIP
 
-	mu sync.Mutex
-	// sessions считает активные сессии по правилам.
-	sessions map[*config.Rule]int
-	// throttle отслеживает число сессий по правилам и интервалам.
-	throttle map[*config.Rule]*throttleState
+	// Для неизменённых правил соседние поколения используют один бюджет.
+	budgets map[*config.Rule]*ruleBudget
+}
+
+type ruleBudget struct {
+	mu       sync.Mutex
+	sessions int
+	throttle throttleState
 }
 
 // throttleState хранит состояние ограничения частоты одного правила.
@@ -49,20 +53,43 @@ type throttleState struct {
 
 // newRuleSet создаёт набор правил конфигурации.
 func newRuleSet(cfg *config.Config) *ruleSet {
-	return &ruleSet{
-		clientRules: cfg.ClientRules,
-		socksRules:  cfg.SocksRules,
-		geo:         cfg.Geo,
-		sessions:    make(map[*config.Rule]int),
-		throttle:    make(map[*config.Rule]*throttleState),
+	return nextRuleSet(cfg, nil)
+}
+
+func nextRuleSet(cfg *config.Config, previous *ruleSet) *ruleSet {
+	rs := &ruleSet{clientRules: cfg.ClientRules, socksRules: cfg.SocksRules, geo: cfg.Geo,
+		budgets: make(map[*config.Rule]*ruleBudget)}
+	var clients, socks []*config.Rule
+	if previous != nil {
+		clients, socks = previous.clientRules, previous.socksRules
 	}
+	initBudgets := func(rules, old []*config.Rule) {
+		for i, rule := range rules {
+			if rule.MaxSessions <= 0 && (rule.Throttle <= 0 || rule.ThrottleInterval <= 0) {
+				continue
+			}
+			if i < len(old) {
+				// Номер строки не является частью политики.
+				a, b := *rule, *old[i]
+				a.Line, b.Line = 0, 0
+				if reflect.DeepEqual(a, b) {
+					rs.budgets[rule] = previous.budgets[old[i]]
+					continue
+				}
+			}
+			rs.budgets[rule] = new(ruleBudget)
+		}
+	}
+	initBudgets(rs.clientRules, clients)
+	initBudgets(rs.socksRules, socks)
+	return rs
 }
 
 // matchClient оценивает клиентские правила для соединения.
 //
 // Исход определяет первое подошедшее правило. Если ни одно правило не
 // подошло, соединение блокируется.
-func (rs *ruleSet) matchClient(src netip.Addr, srcPort uint16, dst netip.Addr) decision {
+func (rs *ruleSet) matchClient(src netip.Addr, srcPort uint16, dst netip.AddrPort) decision {
 	for _, rule := range rs.clientRules {
 		if !rule.From.MatchGeo(src, "", rs.geo) {
 			continue
@@ -70,7 +97,7 @@ func (rs *ruleSet) matchClient(src netip.Addr, srcPort uint16, dst netip.Addr) d
 		if !rule.FromPort.Match(srcPort) {
 			continue
 		}
-		if !rule.To.MatchGeo(dst, "", rs.geo) {
+		if !rule.To.MatchGeo(dst.Addr(), "", rs.geo) || !rule.ToPort.Match(dst.Port()) {
 			continue
 		}
 		return decision{
@@ -116,6 +143,11 @@ func (rs *ruleSet) matchSocks(info requestInfo) decision {
 	for _, rule := range rs.socksRules {
 		if !rs.ruleMatches(rule, info) {
 			continue
+		}
+		// SOCKS4 не может подтвердить пароль. Совпавшее правило завершает
+		// поиск даже при отказе: не переходим к более широкому разрешению.
+		if info.ProxyProtocol == config.SocksV4 && len(rule.PasswordFiles) > 0 {
+			return decision{Rule: rule}
 		}
 		return decision{
 			Allowed:          rule.Action == config.Pass,
@@ -184,23 +216,23 @@ func (rs *ruleSet) matchSocksAddress(info requestInfo, addr netip.Addr) decision
 // Функция возвращает false, если достигнут предел сессий правила или если
 // ограничение частоты правила отклоняет сессию.
 func (rs *ruleSet) acquire(rule *config.Rule) bool {
-	if rule == nil || (rule.MaxSessions <= 0 && (rule.Throttle <= 0 || rule.ThrottleInterval <= 0)) {
+	budget := rs.budgets[rule]
+	if budget == nil {
 		return true
 	}
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
 
 	if rule.MaxSessions > 0 {
-		if rs.sessions[rule] >= rule.MaxSessions {
+		if budget.sessions >= rule.MaxSessions {
 			return false
 		}
 	}
 	if rule.Throttle > 0 && rule.ThrottleInterval > 0 {
-		state := rs.throttle[rule]
+		state := &budget.throttle
 		now := nowSeconds()
-		if state == nil || now >= state.reset {
-			state = &throttleState{count: 0, reset: now + int64(rule.ThrottleInterval)}
-			rs.throttle[rule] = state
+		if now >= state.reset {
+			*state = throttleState{reset: now + int64(rule.ThrottleInterval)}
 		}
 		if state.count >= rule.Throttle {
 			return false
@@ -208,19 +240,20 @@ func (rs *ruleSet) acquire(rule *config.Rule) bool {
 		state.count++
 	}
 	if rule.MaxSessions > 0 {
-		rs.sessions[rule]++
+		budget.sessions++
 	}
 	return true
 }
 
 // release возвращает место сессии по правилу.
 func (rs *ruleSet) release(rule *config.Rule) {
-	if rule == nil || rule.MaxSessions <= 0 {
+	budget := rs.budgets[rule]
+	if budget == nil || rule.MaxSessions <= 0 {
 		return
 	}
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	if rs.sessions[rule] > 0 {
-		rs.sessions[rule]--
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if budget.sessions > 0 {
+		budget.sessions--
 	}
 }

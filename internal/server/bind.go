@@ -1,12 +1,13 @@
 package server
 
 import (
-	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 	"time"
+
+	"hemwire/internal/config"
 )
 
 // listenBind создаёт прослушивающий сокет для запроса BIND.
@@ -15,15 +16,8 @@ import (
 // порт из запроса задают сторону, которая должна подключиться, а не адрес
 // прослушивания. Номер выбранного порта сообщается клиенту в ответе.
 func (s *Server) listenBind(conn net.Conn) (net.Listener, error) {
-	network := "tcp4"
-	host := "0.0.0.0"
-	if local, ok := conn.LocalAddr().(*net.TCPAddr); ok {
-		if ip, ok := netip.AddrFromSlice(local.IP); ok && ip.Unmap().Is6() {
-			network = "tcp6"
-			host = "::"
-		}
-	}
-	listener, err := net.Listen(network, fmt.Sprintf("%s:0", host))
+	local := conn.LocalAddr().(*net.TCPAddr)
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: local.IP, Zone: local.Zone})
 	if err != nil {
 		return nil, err
 	}
@@ -33,21 +27,34 @@ func (s *Server) listenBind(conn net.Conn) (net.Listener, error) {
 	return listener, nil
 }
 
+// acceptBindPhase отделяет срок ожидания участника от срока записи второго
+// ответа. Нулевой таймаут согласования не ограничивает запись ответа.
+func (s *Server) acceptBindPhase(conn net.Conn, listener net.Listener, expected bindExpectationSet, info requestInfo, state *runtimeConfig, rule *config.Rule) (net.Conn, error) {
+	_ = conn.SetDeadline(time.Time{})
+	bindDeadline(listener, connectTimeout(rule, state.cfg))
+	peer, err := s.acceptBind(listener, expected, info, state.rules, rule)
+	if timeout := state.cfg.Timeout.NegotiateDuration(); timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	return peer, err
+}
+
 // acceptBind принимает соединение для запроса BIND.
 //
 // Соединение принимается только от стороны, указанной в запросе: адрес и
 // порт сверяются, если клиент их сообщил. Соединения от посторонних
 // отбрасываются, а ожидание продолжается до истечения таймаута: посторонний
 // не должен срывать легитимное подключение.
-func (s *Server) acceptBind(listener net.Listener, expected bindExpectationSet, client netip.Addr) (net.Conn, error) {
+func (s *Server) acceptBind(listener net.Listener, expected bindExpectationSet, info requestInfo, rules *ruleSet, rule *config.Rule) (net.Conn, error) {
 	for {
 		peer, err := listener.Accept()
 		if err != nil {
 			return nil, err
 		}
-		if !expected.matches(peer) {
+		endpoint := tcpAddrPort(peer.RemoteAddr())
+		if !expected.matches(endpoint) || !rules.bindPeerAllowed(info, endpoint, rule) {
 			s.logger.Warn("bind source mismatch",
-				"client", client.String(),
+				"client", info.Src.String(),
 				"from", peer.RemoteAddr().String(),
 				"expected", expected.String())
 			peer.Close()
@@ -57,22 +64,23 @@ func (s *Server) acceptBind(listener net.Listener, expected bindExpectationSet, 
 	}
 }
 
+// bindPeerAllowed проверяет именно то правило, для которого уже проверены
+// учётные данные и зарезервировано место до первого ответа BIND.
+func (rs *ruleSet) bindPeerAllowed(info requestInfo, peer netip.AddrPort, rule *config.Rule) bool {
+	info.DstPort = peer.Port()
+	d := rs.matchSocksAddress(info, peer.Addr())
+	return d.Allowed && d.Rule == rule
+}
+
 // matches сообщает, соответствует ли подключение ожидаемой стороне.
 //
 // Адрес и порт проверяются независимо: неуказанный адрес не отменяет
 // проверку порта, а неуказанный порт не отменяет проверку адреса.
-func (e bindExpectationSet) matches(peer net.Conn) bool {
-	addr, ok := peer.RemoteAddr().(*net.TCPAddr)
-	if !ok {
+func (e bindExpectationSet) matches(peer netip.AddrPort) bool {
+	if !peer.IsValid() {
 		return false
 	}
-	ip, ok := netip.AddrFromSlice(addr.IP)
-	if !ok {
-		return false
-	}
-	// Адрес приводится к каноническому виду: IPv4-mapped адрес IPv6 и
-	// обычный IPv4-адрес обозначают один и тот же источник.
-	ip = ip.Unmap()
+	ip := peer.Addr()
 
 	// Проверка адреса: если адреса заданы, источник должен входить в их
 	// список. Пустой список означает, что адрес не задан.
@@ -90,7 +98,7 @@ func (e bindExpectationSet) matches(peer net.Conn) bool {
 	}
 
 	// Проверка порта: выполняется независимо от проверки адреса.
-	if e.port != 0 && uint16(addr.Port) != e.port {
+	if e.port != 0 && peer.Port() != e.port {
 		return false
 	}
 	return true
@@ -122,7 +130,7 @@ func bindExpectation(plan targetPlan) bindExpectationSet {
 	set := bindExpectationSet{port: plan.port}
 	for _, addr := range plan.addrs {
 		addr = addr.Unmap()
-		if addr.IsUnspecified() {
+		if addr.IsUnspecified() && plan.host == "" {
 			// Неопределённый адрес не ограничивает источник.
 			continue
 		}

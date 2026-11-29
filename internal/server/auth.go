@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"hemwire/internal/auth/htpasswd"
 	"hemwire/internal/config"
 	"hemwire/internal/socks"
 )
@@ -46,9 +47,9 @@ func authMethodName(m socks.AuthMethod) string {
 //
 // Функция вызывается на первом этапе согласования, когда правило ещё не
 // выбрано.
-func (s *Server) authenticatePrimary(credentials *credentialSet, user, password string) error {
+func (s *Server) authenticatePrimary(credentials *credentialSet, user, password string) (*htpasswd.File, error) {
 	if !s.acquireAuth() {
-		return errors.New("too many concurrent authentications")
+		return nil, errors.New("too many concurrent authentications")
 	}
 	defer s.releaseAuth()
 	return credentials.verifyPrimary(user, password)
@@ -58,10 +59,15 @@ func (s *Server) authenticatePrimary(credentials *credentialSet, user, password 
 //
 // Функция вызывается после выбора правила: она подтверждает, что пароль
 // действителен для этого правила, а не только для объединённого набора.
-func (s *Server) authenticateRule(credentials *credentialSet, rule *config.Rule, user, password string) error {
-	if !credentials.hasRuleOverride(rule) {
-		// Правило не задаёт собственных файлов: действуют общие файлы,
-		// и первичная проверка уже подтвердила пароль.
+func (s *Server) authenticateRule(credentials *credentialSet, rule *config.Rule, user, password string, verified *htpasswd.File) error {
+	if verified == nil {
+		if len(rule.PasswordFiles) != 0 {
+			return errors.New("rule requires authenticated credentials")
+		}
+		return nil
+	}
+	if verified == credentials.effectiveFile(rule) {
+		// Только этот снимок уже подтвердил пароль при согласовании.
 		return nil
 	}
 	if !s.acquireAuth() {
@@ -135,53 +141,60 @@ func (s *Server) dialTarget(addresses []netip.AddrPort, timeout time.Duration, c
 // dialAddress устанавливает соединение с одним адресом.
 func (s *Server) dialAddress(ctx context.Context, address netip.AddrPort, cfg *config.Config) (net.Conn, error) {
 	dialer := net.Dialer{}
-	target := net.JoinHostPort(address.Addr().String(), fmt.Sprint(address.Port()))
-	if local := s.localAddress(target, cfg); local != nil {
-		dialer.LocalAddr = local
+	if len(cfg.External) > 0 && cfg.ExternalRotation != "same-same" {
+		local, err := externalAddress(ctx, address, cfg)
+		if err != nil {
+			return nil, err
+		}
+		dialer.LocalAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(local, 0))
 	}
-	return dialer.DialContext(ctx, "tcp", target)
+	return dialer.DialContext(ctx, "tcp", address.String())
 }
 
-// localAddress возвращает локальный адрес для исходящего соединения или
-// nil, если его должен выбрать ядро.
-func (s *Server) localAddress(destination string, cfg *config.Config) net.Addr {
-	external := cfg.External
-	if len(external) == 0 {
-		return nil
-	}
-	rotation := cfg.ExternalRotation
-	switch rotation {
-	case "same-same":
-		// Используется адрес, к которому подключился клиент, но здесь он
-		// неизвестен, поэтому адрес выбирает ядро.
-		return nil
-	}
-
-	host, _, err := net.SplitHostPort(destination)
-	if err != nil {
-		return nil
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return nil
-	}
-
-	// Используется первый внешний адрес, если только способ выбора не
-	// требует адреса, который выбрала бы таблица маршрутизации.
-	for _, candidate := range external {
-		local, err := netip.ParseAddr(candidate)
-		if err != nil {
-			continue
+// externalAddress выбирает только адрес из списка external. UDP connect
+// запрашивает маршрут у ядра без отправки датаграмм.
+func externalAddress(ctx context.Context, dst netip.AddrPort, cfg *config.Config) (netip.Addr, error) {
+	candidates := make([]netip.Addr, 0, len(cfg.External))
+	for _, text := range cfg.External {
+		addr, err := netip.ParseAddr(text)
+		if err == nil && addr.Unmap().Is4() == dst.Addr().Unmap().Is4() {
+			candidates = append(candidates, addr.Unmap())
 		}
-		if rotation == "route" {
-			// Используется адрес маршрута к назначению.
-			if route, err := net.DialUDP("udp", &net.UDPAddr{IP: local.AsSlice()}, &net.UDPAddr{IP: addr.AsSlice()}); err == nil {
-				route.Close()
+	}
+	if len(candidates) == 0 {
+		return netip.Addr{}, fmt.Errorf("no external address for %s", dst)
+	}
+	if cfg.ExternalRotation != "route" {
+		return candidates[0], nil
+	}
+	probe := func(local net.Addr) (netip.Addr, error) {
+		d := net.Dialer{LocalAddr: local}
+		conn, err := d.DialContext(ctx, "udp", dst.String())
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		defer conn.Close()
+		return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap(), nil
+	}
+	preferred, err := probe(nil)
+	if err == nil {
+		for _, addr := range candidates {
+			if addr == preferred {
+				return addr, nil
 			}
 		}
-		return &net.TCPAddr{IP: local.AsSlice()}
 	}
-	return nil
+	// Если предпочтительный адрес не разрешён конфигурацией, проверяем
+	// наличие маршрута с каждым из разрешённых исходных адресов.
+	for _, addr := range candidates {
+		if err = ctx.Err(); err != nil {
+			return netip.Addr{}, err
+		}
+		if _, err = probe(net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, 0))); err == nil {
+			return addr, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("no usable external address for %s: %w", dst, err)
 }
 
 // normalizeUser убирает украшения, которые некоторые клиенты добавляют к

@@ -165,6 +165,22 @@ func TestLoadFilesMerge(t *testing.T) {
 	}
 }
 
+func TestMalformedKnownHashRejectsMergedFiles(t *testing.T) {
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first"), filepath.Join(dir, "second")
+	if err := os.WriteFile(first, []byte("alice:old-password\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, hash := range []string{"{SHA}YWJj", "$2y$04$short", vectors[0].hash[:59] + "!", "$apr1$salt$short"} {
+		if err := os.WriteFile(second, []byte("alice:"+hash+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := LoadFiles([]string{first, second}); err == nil || f != nil {
+			t.Fatal("malformed override did not reject merged credential set")
+		}
+	}
+}
+
 func TestLoadFileMissing(t *testing.T) {
 	if _, err := LoadFile(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("LoadFile: expected error for missing file")

@@ -202,6 +202,13 @@ func ParseReader(r io.Reader, path string) (*Config, error) {
 		}
 	}
 
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("configuration must contain only one YAML document")
+	}
 	raw, err := decodeRaw(&node)
 	if err != nil {
 		return nil, err

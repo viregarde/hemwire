@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -146,7 +147,11 @@ func New(opts Options) (*Server, error) {
 
 // applyConfig публикует конфигурацию и относящиеся к ней объекты.
 func (s *Server) applyConfig(cfg *config.Config) error {
-	rules := newRuleSet(cfg)
+	var previous *ruleSet
+	if state := s.state.Load(); state != nil {
+		previous = state.rules
+	}
+	rules := nextRuleSet(cfg, previous)
 
 	credentials, err := loadCredentials(cfg, s.logger)
 	if err != nil {
@@ -169,6 +174,9 @@ func (s *Server) applyConfig(cfg *config.Config) error {
 //
 // Уже установленные сессии это не затрагивает.
 func (s *Server) Reload(cfg *config.Config) error {
+	if !slices.Equal(s.Config().Listen, cfg.Listen) {
+		return errors.New("changing listen requires a restart")
+	}
 	if err := s.applyConfig(cfg); err != nil {
 		return err
 	}
@@ -348,8 +356,7 @@ func (s *Server) handle(conn net.Conn) {
 	applyTCPFinWait(conn, cfg)
 	remote, _ := netip.AddrFromSlice(conn.RemoteAddr().(*net.TCPAddr).IP)
 	remote = remote.Unmap()
-	local, _ := netip.AddrFromSlice(conn.LocalAddr().(*net.TCPAddr).IP)
-	local = local.Unmap()
+	local := tcpAddrPort(conn.LocalAddr())
 	remotePort := uint16(conn.RemoteAddr().(*net.TCPAddr).Port)
 
 	// Снимок правил используется и для оценки, и для резервирования места:

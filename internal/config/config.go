@@ -87,6 +87,8 @@ type Timeout struct {
 	IOTCP int
 	// IOUDP — таймаут простоя для сессий UDP.
 	IOUDP int
+	// Явный ноль в YAML отличается от наследования общего таймаута IO.
+	ioTCPSet, ioUDPSet bool
 	// TCPFinWait — таймаут состояния FIN-WAIT-2.
 	TCPFinWait int
 }
@@ -106,10 +108,10 @@ func (t Timeout) ConnectDuration() time.Duration {
 // длительности.
 func (t Timeout) IODuration(udp bool) time.Duration {
 	if udp {
-		if t.IOUDP > 0 {
+		if t.ioUDPSet || t.IOUDP > 0 {
 			return secondsToDuration(t.IOUDP)
 		}
-	} else if t.IOTCP > 0 {
+	} else if t.ioTCPSet || t.IOTCP > 0 {
 		return secondsToDuration(t.IOTCP)
 	}
 	return secondsToDuration(t.IO)

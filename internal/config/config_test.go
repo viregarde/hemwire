@@ -1,11 +1,13 @@
 package config
 
 import (
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // parseString разбирает конфигурацию из строки.
@@ -39,6 +41,52 @@ func TestParseMinimal(t *testing.T) {
 	}
 }
 
+func TestListenInterfaceAndFamily(t *testing.T) {
+	parseStringError(t, "listen:\n  - address: no-such-hemwire-interface\n")
+	parseStringError(t, "listen:\n  - address: 127.0.0.1\n    protocol: ipv6\n")
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagLoopback == 0 {
+			continue
+		}
+		addrs, err := InterfaceAddresses(iface.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ip := range addrs {
+			if !ip.Is4() {
+				continue
+			}
+			cfg := parseString(t, "listen:\n  - address: "+iface.Name+"\n    protocol: ipv4\n")
+			if l := cfg.Listen[0]; l.Interface != iface.Name || l.Address != ip.String() {
+				t.Fatalf("resolved listener = %+v, want %s on %s", l, ip, iface.Name)
+			}
+			return
+		}
+	}
+	t.Skip("no IPv4 loopback interface")
+}
+
+func TestProtocolIdleTimeoutInheritance(t *testing.T) {
+	for _, tc := range []struct {
+		text     string
+		tcp, udp time.Duration
+	}{
+		{"", 0, 24 * time.Hour},
+		{"timeouts: {io: 60}", time.Minute, time.Minute},
+		{"timeouts: {io: 60, io_tcp: 0}", 0, time.Minute},
+		{"timeouts: {io: 60, io_udp: 0}", time.Minute, 0},
+	} {
+		tm := parseString(t, tc.text).Timeout
+		if gotTCP, gotUDP := tm.IODuration(false), tm.IODuration(true); gotTCP != tc.tcp || gotUDP != tc.udp {
+			t.Errorf("%q: TCP/UDP = %v/%v, want %v/%v", tc.text, gotTCP, gotUDP, tc.tcp, tc.udp)
+		}
+	}
+}
+
 func TestParseEmpty(t *testing.T) {
 	cfg := parseString(t, "")
 	if len(cfg.Listen) != 1 {
@@ -46,6 +94,27 @@ func TestParseEmpty(t *testing.T) {
 	}
 	if cfg.Listen[0].Port != 1080 {
 		t.Errorf("default port = %d, want 1080", cfg.Listen[0].Port)
+	}
+}
+
+func TestParseSingleDocument(t *testing.T) {
+	const first = "socks_auth: [username]\n"
+	parseString(t, first+"...\n# end\n")
+	for _, tail := range []string{"---\n", "---\nsocks_auth: [none]\n", "---\n[unterminated\n"} {
+		parseStringError(t, first+tail)
+	}
+}
+
+func TestSystemdProfileListensOnlyOnLoopback(t *testing.T) {
+	cfg, err := Parse(filepath.Join("..", "..", "systemd", "hemwire.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, listener := range cfg.Listen {
+		addr, err := netip.ParseAddr(listener.Address)
+		if err != nil || !addr.IsLoopback() {
+			t.Fatalf("systemd listener is not loopback: %v", listener)
+		}
 	}
 }
 
@@ -376,6 +445,7 @@ socks_rules:
   - action: pass
     from: 0.0.0.0/0
     to: 0.0.0.0/0
+    command: [connect]
     password_files: [/etc/vip.htpasswd]
 `)
 	if len(cfg.SocksRules) != 1 {
@@ -384,6 +454,22 @@ socks_rules:
 	if len(cfg.SocksRules[0].PasswordFiles) != 1 {
 		t.Errorf("rule password files = %v, want 1", cfg.SocksRules[0].PasswordFiles)
 	}
+}
+
+func TestReplyPolicyValidation(t *testing.T) {
+	const rule = "socks_rules:\n  - action: pass\n"
+	const files = "    password_files: [/etc/users]\n"
+	for _, tc := range []struct{ fields, want string }{
+		{"    command: [bind, bindreply]\n", "bindreply"},
+		{files, "udpreply"},
+		{files + "    command: [connect, udpreply]\n", "udpreply"},
+	} {
+		if err := parseStringError(t, rule+tc.fields); !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("got %v, want %s", err, tc.want)
+		}
+	}
+	parseString(t, rule+files+"    protocol: [tcp]\n")
+	parseString(t, rule+files+"    command: [udpassociate]\n")
 }
 
 func TestParseUDP(t *testing.T) {

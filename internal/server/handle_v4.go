@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	"hemwire/internal/config"
@@ -29,6 +30,14 @@ func (s *Server) handleV4(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		return
 	}
 
+	// SOCKS4/4a не поддерживает пароль: глобальный запрет none действует
+	// независимо от выбранного впоследствии правила, до DNS и BIND.
+	if !slices.Contains(cfg.SocksAuth, "none") {
+		s.counters.AuthFailure()
+		_ = socks.WriteReply4(conn, socks.RepNotAllowed, netip.AddrPort{})
+		return
+	}
+
 	// Правила решают, разрешён ли запрос. Назначение готовится один раз:
 	// имя узла разрешается один раз, а правила оцениваются для каждого
 	// полученного адреса.
@@ -46,7 +55,9 @@ func (s *Server) handleV4(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		// поэтому проверка и установление соединения неразделимы.
 		s.handleConnectV4(conn, reader, req, plan, remote, remotePort, state)
 	case socks.CmdBind:
-		decision, ok := s.selectDecisionV4(req, plan, remote, remotePort, state)
+		plan.addrs = onlyIPv4Addrs(plan.addrs)
+		info := requestInfoV4(req, plan, remote, remotePort)
+		decision, ok := state.rules.selectAddress(info, plan)
 		if !ok {
 			s.counters.RuleBlock()
 			s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
@@ -64,19 +75,14 @@ func (s *Server) handleV4(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		defer rules.release(decision.Rule)
-		s.handleBindV4(conn, reader, req, plan, remote, decision.Rule, cfg)
+		s.handleBindV4(conn, reader, req, plan, info, decision.Rule, state)
 	default:
 		_ = socks.WriteReply4(conn, socks.RepCommandNotSupported, netip.AddrPort{})
 	}
 }
 
-// selectDecisionV4 выбирает правило для запроса SOCKS4.
-//
-// Для каждого адреса назначения правила оцениваются отдельно: имя узла и
-// адрес доступны правилам одновременно, поэтому запрет по сети действует и
-// на запрос с именем узла.
-func (s *Server) selectDecisionV4(req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, state *runtimeConfig) (decision, bool) {
-	info := requestInfo{
+func requestInfoV4(req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16) requestInfo {
+	return requestInfo{
 		Src:           remote.Unmap(),
 		SrcPort:       remotePort,
 		Dst:           req.Target.Addr.Unmap(),
@@ -87,16 +93,6 @@ func (s *Server) selectDecisionV4(req *socks.Request, plan targetPlan, remote ne
 		ProxyProtocol: config.SocksV4,
 		Method:        "none",
 	}
-	rules := state.rules
-
-	var last decision
-	for _, addr := range plan.addrs {
-		last = rules.matchSocksAddress(info, addr)
-		if last.Allowed {
-			return last, true
-		}
-	}
-	return last, false
 }
 
 // handleConnectV4 обслуживает запрос CONNECT клиента SOCKS4.
@@ -127,17 +123,7 @@ func (s *Server) handleConnectV4(conn net.Conn, reader *bufio.Reader, req *socks
 	}
 	defer s.releaseSession()
 
-	info := requestInfo{
-		Src:           remote.Unmap(),
-		SrcPort:       remotePort,
-		Dst:           req.Target.Addr.Unmap(),
-		DstPort:       req.Target.Port,
-		Host:          plan.host,
-		Command:       commandToConfig(req.Command),
-		Protocol:      config.ProtoTCP,
-		ProxyProtocol: config.SocksV4,
-		Method:        "none",
-	}
+	info := requestInfoV4(req, plan, remote, remotePort)
 	rules := state.rules
 	deadline := connectDeadline(cfg)
 
@@ -215,7 +201,8 @@ func (s *Server) handleConnectV4(conn net.Conn, reader *bufio.Reader, req *socks
 }
 
 // handleBindV4 обслуживает запрос BIND клиента SOCKS4.
-func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
+func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, info requestInfo, rule *config.Rule, state *runtimeConfig) {
+	remote, cfg := info.Src, state.cfg
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
 	if !s.acquireSession() {
@@ -233,11 +220,6 @@ func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Re
 	// Ожидаемые адреса берутся из подготовленного назначения: имя узла
 	// разрешено один раз, поэтому участник BIND проверяется по тем же
 	// адресам, что проверялись правилами.
-	plan.addrs = onlyIPv4Addrs(plan.addrs)
-	if len(plan.addrs) == 0 {
-		_ = socks.WriteReply4(conn, socks.RepHostUnreachable, netip.AddrPort{})
-		return
-	}
 	expected := bindExpectation(plan)
 
 	address := plan.host
@@ -252,7 +234,7 @@ func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Re
 	}
 	defer s.closeTrackedListener(listener)
 
-	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPortFrom(listener.Addr())); err != nil {
+	if err := socks.WriteReply4(conn, socks.RepSuccess, tcpAddrPort(listener.Addr())); err != nil {
 		return
 	}
 
@@ -261,9 +243,9 @@ func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Re
 	defer s.counters.SessionEnd()
 
 	// Подключение принимается только от стороны, указанной в запросе.
-	bindDeadline(listener, connectTimeout(rule, cfg))
-	peer, err := s.acceptBind(listener, expected, remote)
+	peer, err := s.acceptBindPhase(conn, listener, expected, info, state, rule)
 	if err != nil {
+		_ = socks.WriteReply4(conn, socks.RepFailure, netip.AddrPort{})
 		return
 	}
 	if !s.trackConn(peer) {
@@ -271,7 +253,7 @@ func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Re
 	}
 	defer s.closeTracked(peer)
 
-	if err := socks.WriteReply4(conn, socks.RepSuccess, localAddrPort(peer)); err != nil {
+	if err := socks.WriteReply4(conn, socks.RepSuccess, tcpAddrPort(peer.RemoteAddr())); err != nil {
 		return
 	}
 

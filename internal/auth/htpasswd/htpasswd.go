@@ -239,7 +239,12 @@ func Parse(r io.Reader) (*File, []string, error) {
 		}
 		scheme, err := detectScheme(hash)
 		if err != nil {
-			f.warnings = append(f.warnings, fmt.Sprintf("line %d: user %q: %v", line, user, err))
+			detail := fmt.Errorf("line %d: user %q: %w", line, user, err)
+			if errors.Is(err, errUnsupportedScheme) {
+				f.warnings = append(f.warnings, detail.Error())
+			} else if firstErr == nil {
+				firstErr = detail
+			}
 			continue
 		}
 		f.users[user] = Entry{Scheme: scheme, Hash: hash}
@@ -290,6 +295,8 @@ func LoadFiles(paths []string) (*File, error) {
 	return merged, nil
 }
 
+var errUnsupportedScheme = errors.New("unsupported hash scheme")
+
 // detectScheme определяет схему хранения пароля по сохранённому хэшу.
 func detectScheme(hash string) (Scheme, error) {
 	switch {
@@ -306,21 +313,33 @@ func detectScheme(hash string) (Scheme, error) {
 		}
 		return SchemeAPR1, nil
 	case strings.HasPrefix(hash, "{SHA}"):
-		if _, err := base64.StdEncoding.DecodeString(hash[len("{SHA}"):]); err != nil {
-			return SchemeUnknown, fmt.Errorf("invalid SHA-1 hash: %w", err)
+		digest, err := base64.StdEncoding.Strict().DecodeString(hash[len("{SHA}"):])
+		if err != nil || len(digest) != sha1.Size {
+			return SchemeUnknown, errors.New("invalid SHA-1 hash")
 		}
 		return SchemeSHA1, nil
 	case strings.HasPrefix(hash, "$"):
 		end := strings.IndexByte(hash[1:], '$') + 1
-		return SchemeUnknown, fmt.Errorf("unsupported hash scheme %q", hash[:end+1])
+		return SchemeUnknown, fmt.Errorf("%w %q", errUnsupportedScheme, hash[:end+1])
 	case len(hash) == 13:
-		return SchemeUnknown, errors.New("legacy DES crypt(3) hashes are not supported, use bcrypt (htpasswd -B)")
+		return SchemeUnknown, fmt.Errorf("%w: legacy DES crypt(3), use bcrypt (htpasswd -B)", errUnsupportedScheme)
 	default:
 		return SchemePlain, nil
 	}
 }
 
+var bcryptEncoding = base64.NewEncoding("./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789").WithPadding(base64.NoPadding).Strict()
+
 func checkBcrypt(hash string) error {
+	if len(hash) != 60 || hash[6] != '$' || hash[4] < '0' || hash[4] > '9' || hash[5] < '0' || hash[5] > '9' {
+		return errors.New("invalid bcrypt hash format")
+	}
+	if _, err := bcryptEncoding.DecodeString(hash[7:29]); err != nil {
+		return errors.New("invalid bcrypt salt")
+	}
+	if _, err := bcryptEncoding.DecodeString(hash[29:]); err != nil {
+		return errors.New("invalid bcrypt digest")
+	}
 	if _, err := bcrypt.Cost([]byte(hash)); err != nil {
 		return fmt.Errorf("invalid bcrypt hash: %w", err)
 	}

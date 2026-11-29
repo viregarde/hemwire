@@ -41,6 +41,13 @@ func ValidateCredentials(cfg *config.Config) error {
 // файла отклоняет конфигурацию целиком, поэтому частично применённые
 // учётные данные не публикуются.
 func loadCredentials(cfg *config.Config, logger *logging.Logger) (*credentialSet, error) {
+	for _, rules := range [][]*config.Rule{cfg.ClientRules, cfg.SocksRules} {
+		for _, rule := range rules {
+			if err := rule.ValidateReplyPolicy(); err != nil {
+				return nil, fmt.Errorf("rule %d: %w", rule.Line, err)
+			}
+		}
+	}
 	set := &credentialSet{
 		global: htpasswd.New(),
 		byRule: make(map[*config.Rule]*htpasswd.File),
@@ -97,9 +104,9 @@ func (c *credentialSet) effectiveFile(rule *config.Rule) *htpasswd.File {
 //
 // Функция не проверяет принадлежность пользователя к файлу правила: это
 // делается после выбора правила, когда известно, какое правило применяется.
-func (c *credentialSet) verifyPrimary(user, password string) error {
+func (c *credentialSet) verifyPrimary(user, password string) (*htpasswd.File, error) {
 	if c == nil || len(c.files) == 0 {
-		return errors.New("no credential file configured")
+		return nil, errors.New("no credential file configured")
 	}
 	var lastErr error
 	for _, files := range c.files {
@@ -107,15 +114,15 @@ func (c *credentialSet) verifyPrimary(user, password string) error {
 			continue
 		}
 		if err := files.Verify(user, password); err == nil {
-			return nil
+			return files, nil
 		} else {
 			lastErr = err
 		}
 	}
 	if lastErr == nil {
-		return errors.New("no credential file configured")
+		return nil, errors.New("no credential file configured")
 	}
-	return lastErr
+	return nil, lastErr
 }
 
 // verifyRule проверяет учётные данные по файлу правила.
@@ -128,14 +135,4 @@ func (c *credentialSet) verifyRule(rule *config.Rule, user, password string) err
 		return errors.New("no credential file configured for the rule")
 	}
 	return files.Verify(user, password)
-}
-
-// hasRuleOverride сообщает, задаёт ли правило собственные файлы
-// учётных данных.
-func (c *credentialSet) hasRuleOverride(rule *config.Rule) bool {
-	if c == nil || rule == nil {
-		return false
-	}
-	_, ok := c.byRule[rule]
-	return ok
 }

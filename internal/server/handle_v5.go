@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"hemwire/internal/auth/htpasswd"
 	"hemwire/internal/config"
 	"hemwire/internal/relay"
 	"hemwire/internal/socks"
@@ -36,7 +37,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 	// правила пароль подтверждается его файлом и больше не нужен.
 	// Открытый пароль не попадает ни в журнал, ни в долгоживущую сессию.
 	var password string
-	authenticated := false
+	var verified *htpasswd.File
 	switch method {
 	case "none":
 		if err := socks.WriteMethodSelection(conn, socks.AuthNone); err != nil {
@@ -55,7 +56,8 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		password = secret
 		// Первичная проверка идёт по объединённому набору файлов: на этом
 		// этапе ещё неизвестно, какое правило применится к запросу.
-		if err := s.authenticatePrimary(state.credentials, user, password); err != nil {
+		verified, err = s.authenticatePrimary(state.credentials, user, password)
+		if err != nil {
 			// Статус должен дойти до клиента до закрытия соединения.
 			_ = socks.WriteUsernamePasswordStatus(conn, false)
 			_ = socks.Flush(conn)
@@ -63,7 +65,6 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			s.logger.Info("authentication failed", "client", remote.String(), "user", user, "error", err.Error())
 			return
 		}
-		authenticated = true
 		if err := socks.WriteUsernamePasswordStatus(conn, true); err != nil {
 			return
 		}
@@ -88,13 +89,14 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		return
 	}
 
+	info := s.requestInfo(req, plan, remote, remotePort, method, user)
 	switch req.Command {
 	case socks.CmdConnect:
 		// Правила и резервы оцениваются для каждого адреса отдельно,
 		// поэтому проверка и установление соединения неразделимы.
-		s.handleConnect(conn, reader, req, plan, remote, remotePort, method, user, password, authenticated, state)
+		s.handleConnect(conn, reader, req, plan, remote, remotePort, method, user, password, verified, state)
 	case socks.CmdBind:
-		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user, state)
+		decision, ok := state.rules.selectAddress(info, plan)
 		if !ok {
 			s.counters.RuleBlock()
 			s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
@@ -112,12 +114,12 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		defer rules.release(decision.Rule)
-		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote, state) {
+		if !s.confirmRule(conn, decision.Rule, user, password, verified, remote, state) {
 			return
 		}
-		s.handleBind(conn, reader, req, plan, remote, decision.Rule, cfg)
+		s.handleBind(conn, reader, req, plan, info, decision.Rule, state)
 	case socks.CmdUDPAssociate:
-		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user, state)
+		decision, ok := state.rules.selectAddress(info, plan)
 		if !ok {
 			s.counters.RuleBlock()
 			s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
@@ -134,7 +136,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		defer rules.release(decision.Rule)
-		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote, state) {
+		if !s.confirmRule(conn, decision.Rule, user, password, verified, remote, state) {
 			return
 		}
 		s.handleUDPAssociate(conn, req, remote, remotePort, method, user, decision.Rule, cfg)
@@ -148,11 +150,8 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 // Правило с собственными файлами не принимает пароль, подтверждённый только
 // общими файлами: иначе ограничение правила обходилось бы паролем из
 // другого источника. Отказ отправляется клиенту до выполнения команды.
-func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password string, authenticated bool, remote netip.Addr, state *runtimeConfig) bool {
-	if !authenticated {
-		return true
-	}
-	if err := s.authenticateRule(state.credentials, rule, user, password); err != nil {
+func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password string, verified *htpasswd.File, remote netip.Addr, state *runtimeConfig) bool {
+	if err := s.authenticateRule(state.credentials, rule, user, password, verified); err != nil {
 		s.counters.AuthFailure()
 		s.logger.Info("authentication failed", "client", remote.String(), "user", user,
 			"rule", ruleDescription(rule), "error", err.Error())
@@ -162,7 +161,7 @@ func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password st
 	return true
 }
 
-// selectDecision выбирает правило для запроса.
+// selectAddress выбирает правило для запроса.
 //
 // Для каждого адреса назначения правила оцениваются отдельно: имя узла и
 // адрес доступны правилам одновременно, поэтому запрет по сети действует и
@@ -171,10 +170,7 @@ func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password st
 // Возвращается решение по первому разрешённому адресу. Если ни один адрес
 // не разрешён, возвращается решение по последнему совпавшему правилу —
 // оно объясняет причину отказа.
-func (s *Server) selectDecision(req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user string, state *runtimeConfig) (decision, bool) {
-	info := s.requestInfo(req, plan, remote, remotePort, method, user)
-	rules := state.rules
-
+func (rules *ruleSet) selectAddress(info requestInfo, plan targetPlan) (decision, bool) {
 	var last decision
 	for _, addr := range plan.addrs {
 		last = rules.matchSocksAddress(info, addr)
@@ -260,7 +256,7 @@ func commandToConfig(cmd socks.Command) config.Command {
 // оцениваются отдельно, и только разрешённый адрес используется для
 // установления соединения. Поэтому ограничение доступа нельзя обойти ни
 // указанием имени узла, ни перебором адресов ответа DNS.
-func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user, password string, authenticated bool, state *runtimeConfig) {
+func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user, password string, verified *htpasswd.File, state *runtimeConfig) {
 	cfg := state.cfg
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
@@ -288,19 +284,8 @@ func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.R
 			blocked = decision.Rule
 			continue
 		}
-		// Учётные данные подтверждаются действующим файлом правила: до
-		// установления соединения пароль не должен приниматься, если он
-		// принадлежит другому набору файлов. Пустой пароль допустим по
-		// RFC 1929, поэтому решение принимает флаг аутентификации, а не
-		// сам пароль.
-		if authenticated {
-			if err := s.authenticateRule(state.credentials, decision.Rule, user, password); err != nil {
-				s.counters.AuthFailure()
-				s.logger.Info("authentication failed", "client", remote.String(), "user", user,
-					"rule", ruleDescription(decision.Rule), "error", err.Error())
-				_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
-				return
-			}
+		if !s.confirmRule(conn, decision.Rule, user, password, verified, remote, state) {
+			return
 		}
 		// Пределы правила socks: число одновременных сессий и частоту их
 		// установления. Правило резервирует место на время сессии.
@@ -373,7 +358,8 @@ func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.R
 }
 
 // handleBind обслуживает запрос BIND.
-func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
+func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, info requestInfo, rule *config.Rule, state *runtimeConfig) {
+	remote, cfg := info.Src, state.cfg
 	// Адрес и порт из запроса задают сторону, которая подключится к
 	// серверу. Сам сервер слушает на своём локальном адресе.
 	//
@@ -395,7 +381,7 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 	}
 	defer s.closeTrackedListener(listener)
 
-	bound := localAddrPortFrom(listener.Addr())
+	bound := tcpAddrPort(listener.Addr())
 	if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
 		return
 	}
@@ -416,10 +402,10 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 	defer s.counters.SessionEnd()
 
 	// Подключение принимается только от стороны, указанной в запросе.
-	bindDeadline(listener, connectTimeout(rule, cfg))
-	peer, err := s.acceptBind(listener, expected, remote)
+	peer, err := s.acceptBindPhase(conn, listener, expected, info, state, rule)
 	if err != nil {
 		s.logger.Debug("no peer connected for a bind request", "address", address, "error", err.Error())
+		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
 		return
 	}
 	if !s.trackConn(peer) {
@@ -429,7 +415,7 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 
 	// Второй ответ сообщает клиенту, где находится противоположная
 	// сторона.
-	peerAddr := localAddrPort(peer)
+	peerAddr := tcpAddrPort(peer.RemoteAddr())
 	if err := socks.WriteReply(conn, socks.RepSuccess, peerAddr); err != nil {
 		return
 	}
@@ -532,16 +518,11 @@ func replyForDialError(err error) socks.Reply {
 
 // localAddrPort возвращает локальный адрес соединения.
 func localAddrPort(conn net.Conn) netip.AddrPort {
-	addr, ok := conn.LocalAddr().(*net.TCPAddr)
-	if !ok {
-		return netip.AddrPort{}
-	}
-	ip, _ := netip.AddrFromSlice(addr.IP)
-	return netip.AddrPortFrom(ip.Unmap(), uint16(addr.Port))
+	return tcpAddrPort(conn.LocalAddr())
 }
 
-// localAddrPortFrom возвращает адрес прослушивающего сокета.
-func localAddrPortFrom(addr net.Addr) netip.AddrPort {
+// tcpAddrPort приводит адрес TCP к каноническому виду.
+func tcpAddrPort(addr net.Addr) netip.AddrPort {
 	tcpAddr, ok := addr.(*net.TCPAddr)
 	if !ok {
 		return netip.AddrPort{}
