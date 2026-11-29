@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -51,7 +52,7 @@ type configListen struct {
 // другое значение.
 func listen(addresses []configListen, workers int, reuseAddr bool) (*listenerSet, error) {
 	if workers < 1 {
-		workers = 1
+		workers = runtime.GOMAXPROCS(0)
 	}
 	if workers > runtime.NumCPU()*4 {
 		workers = runtime.NumCPU() * 4
@@ -91,27 +92,46 @@ func listen(addresses []configListen, workers int, reuseAddr bool) (*listenerSet
 	// соединения принимались параллельно.
 	for _, ln := range set.listeners {
 		set.wg.Add(1)
-		go func(ln net.Listener) {
+		go func() {
 			defer set.wg.Done()
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					select {
-					case set.errs <- err:
-					case <-set.ctx.Done():
-					}
-					return
-				}
-				select {
-				case set.accepted <- conn:
-				case <-set.ctx.Done():
-					conn.Close()
-					return
-				}
-			}
-		}(ln)
+			set.acceptLoop(ln)
+		}()
 	}
 	return set, nil
+}
+
+func (l *listenerSet) acceptLoop(ln net.Listener) {
+	const initial = 5 * time.Millisecond
+	delay := initial
+	for l.ctx.Err() == nil {
+		conn, err := ln.Accept()
+		if err != nil {
+			var ne net.Error
+			if (errors.As(err, &ne) && ne.Temporary()) || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-l.ctx.Done():
+					timer.Stop()
+					return
+				}
+				delay = min(delay*2, time.Second)
+				continue
+			}
+			select {
+			case l.errs <- fmt.Errorf("accept %s: %w", ln.Addr(), err):
+			case <-l.ctx.Done():
+			}
+			return
+		}
+		delay = initial
+		select {
+		case l.accepted <- conn:
+		case <-l.ctx.Done():
+			conn.Close()
+			return
+		}
+	}
 }
 
 // listenOnce создаёт один прослушивающий сокет.
@@ -169,6 +189,8 @@ func (l *listenerSet) Addrs() []net.Addr {
 // будет отменён.
 func (l *listenerSet) Accept(ctx context.Context) (net.Conn, error) {
 	select {
+	case <-l.ctx.Done():
+		return nil, net.ErrClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case err := <-l.errs:

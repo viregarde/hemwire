@@ -74,6 +74,9 @@ func (c *Config) resolve() error {
 	if c.MaxAuth < 0 {
 		return fmt.Errorf("max_auth must not be negative")
 	}
+	if c.UDPMaxResolved < 0 {
+		return fmt.Errorf("udp.max_resolved must not be negative")
+	}
 	if c.UDPMaxDestinations < 0 {
 		return fmt.Errorf("udp.max_destinations must not be negative")
 	}

@@ -63,6 +63,9 @@ func (raw *rawConfig) compile(path string) (*Config, error) {
 	if settings.UDP.ConnectDst != nil {
 		cfg.UDPConnectDst = *settings.UDP.ConnectDst
 	}
+	if settings.UDP.MaxResolved != nil {
+		cfg.UDPMaxResolved = *settings.UDP.MaxResolved
+	}
 	if settings.UDP.MaxDestinations != nil {
 		cfg.UDPMaxDestinations = *settings.UDP.MaxDestinations
 	}

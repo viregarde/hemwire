@@ -39,14 +39,6 @@ func testServerWithLogger(t *testing.T, cfg *config.Config, logger *logging.Logg
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if len(srv.listeners.listeners) == 0 {
-		// Сервер создан без прослушивающих сокетов; создаём один.
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("Listen: %v", err)
-		}
-		srv.listeners = &listenerSet{listeners: []net.Listener{ln}}
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go srv.Serve(ctx)
 	t.Cleanup(func() {
@@ -1851,6 +1843,12 @@ func TestServerReload(t *testing.T) {
 	}
 	if srv.Config() != newCfg {
 		t.Error("the configuration was not replaced")
+	}
+	previous := srv.state.Load()
+	bad := defaultConfig()
+	bad.SocksRules[0].PasswordFiles = []string{t.TempDir() + "/missing"}
+	if err := srv.Reload(bad); err == nil || srv.state.Load() != previous {
+		t.Fatal("failed credential reload must retain the previous snapshot")
 	}
 }
 

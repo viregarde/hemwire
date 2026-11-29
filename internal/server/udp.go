@@ -19,6 +19,7 @@ import (
 var (
 	errUDPDenied           = errors.New("the destination is not allowed by the ruleset")
 	errUDPDestinationLimit = errors.New("the udp destination limit is reached")
+	errUDPResolvedLimit    = errors.New("the udp domain pin limit is reached")
 )
 
 // udpManager управляет UDP-ассоциациями сервера.
@@ -160,7 +161,8 @@ type udpAssociation struct {
 	srcAddr netip.AddrPort
 	// frag — сборщик фрагментированных датаграмм.
 	frag *udpReassembler
-	// resolved закрепляет результат разрешения домена за ассоциацией.
+	// resolved принадлежит единственному циклу чтения клиентских пакетов.
+	// Привязки сохраняются до конца ассоциации, независимо от жизни сокета.
 	resolved map[udpDestination]netip.AddrPort
 	// counter — закреплённый сегмент пакетных счётчиков ассоциации.
 	counter *stats.UDPCounter
@@ -352,7 +354,7 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 		a.touch()
 		// Заголовок запроса не пересылается: назначение ожидает чистую
 		// полезную нагрузку.
-		if _, err := socket.conn.Write(payload); err != nil {
+		if _, err := socket.write(payload); err != nil {
 			if a.manager.server.logger.Enabled(logging.LevelDebug) {
 				a.manager.server.logger.Debug("failed to send the udp packet", "error", err.Error())
 			}
@@ -372,16 +374,12 @@ func (a *udpAssociation) resolveUDPDestination(destination udpDestination, cfg *
 		return netip.AddrPort{}, "", errors.New("empty host name")
 	}
 
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return netip.AddrPort{}, "", errors.New("the association is closed")
-	}
 	if dst, ok := a.resolved[destination]; ok {
-		a.mu.Unlock()
 		return dst, destination.domain, nil
 	}
-	a.mu.Unlock()
+	if limit := cfg.UDPMaxResolved; limit > 0 && len(a.resolved) >= limit {
+		return netip.AddrPort{}, "", errUDPResolvedLimit
+	}
 
 	server := a.manager.server
 	ctx, cancel := server.resolveContext(cfg)
@@ -391,17 +389,6 @@ func (a *udpAssociation) resolveUDPDestination(destination udpDestination, cfg *
 		return netip.AddrPort{}, "", err
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return netip.AddrPort{}, "", errors.New("the association is closed")
-	}
-	// Единый read-loop обычно делает вторую проверку излишней, но она
-	// сохраняет корректность при конкурентном использовании в тестах.
-	if existing, ok := a.resolved[destination]; ok {
-		return existing, destination.domain, nil
-	}
-	a.resolved[destination] = resolved
 	return resolved, destination.domain, nil
 }
 
@@ -420,7 +407,14 @@ func (a *udpAssociation) socketFor(destination udpDestination, cfg *config.Confi
 	if !a.allowed(dst, domain) {
 		return nil, errUDPDenied
 	}
+	socket, err := a.destinationSocket(dst, cfg)
+	if err == nil && destination.isDomain {
+		a.resolved[destination] = dst
+	}
+	return socket, err
+}
 
+func (a *udpAssociation) destinationSocket(dst netip.AddrPort, cfg *config.Config) (*udpSocket, error) {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -443,11 +437,17 @@ func (a *udpAssociation) socketFor(destination udpDestination, cfg *config.Confi
 
 	// Сокет создаётся вне блокировки, чтобы пакеты других назначений не
 	// задерживались.
-	local := &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0}
-	if cfg.UDPConnectDst {
-		local = &net.UDPAddr{IP: net.IP{0, 0, 0, 0}, Port: 0}
+	network := "udp6"
+	if dst.Addr().Is4() {
+		network = "udp4"
 	}
-	conn, err := net.DialUDP("udp", local, net.UDPAddrFromAddrPort(dst))
+	var conn *net.UDPConn
+	var err error
+	if cfg.UDPConnectDst {
+		conn, err = net.DialUDP(network, nil, net.UDPAddrFromAddrPort(dst))
+	} else {
+		conn, err = net.ListenUDP(network, nil)
+	}
 	if err != nil {
 		a.manager.releaseSocket()
 		return nil, err
@@ -504,14 +504,24 @@ func (a *udpAssociation) allowed(dst netip.AddrPort, domain string) bool {
 	return decision.Allowed
 }
 
-// readFromTarget перенаправляет ответы назначения клиенту.
+func (s *udpSocket) write(payload []byte) (int, error) {
+	if s.conn.RemoteAddr() != nil {
+		return s.conn.Write(payload)
+	}
+	return s.conn.WriteToUDPAddrPort(payload, s.dst)
+}
+
+// readFromTarget перенаправляет только ответы ожидаемого назначения.
 func (a *udpAssociation) readFromTarget(socket *udpSocket) {
 	buf := make([]byte, 65535)
 	for {
-		n, err := socket.conn.Read(buf)
+		n, from, err := socket.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			a.removeSocket(socket)
 			return
+		}
+		if netip.AddrPortFrom(from.Addr().Unmap(), from.Port()) != socket.dst {
+			continue
 		}
 		// Время последнего использования обновляется под блокировкой:
 		// его читает горутина, удаляющая неиспользуемые сокеты.

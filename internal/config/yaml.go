@@ -115,6 +115,7 @@ type rawUDP struct {
 	ConnectDst *bool `yaml:"connect_dst"`
 	// MaxDestinations — предел назначений одной ассоциации.
 	MaxDestinations *int `yaml:"max_destinations"`
+	MaxResolved     *int `yaml:"max_resolved"`
 	// MaxSockets — общий предел сокетов назначений сервера.
 	MaxSockets *int `yaml:"max_sockets"`
 }
@@ -321,6 +322,7 @@ var udpKeys = map[string]bool{
 	"port_range":       true,
 	"connect_dst":      true,
 	"max_destinations": true,
+	"max_resolved":     true,
 	"max_sockets":      true,
 }
 

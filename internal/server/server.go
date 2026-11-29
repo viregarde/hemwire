@@ -107,7 +107,7 @@ type Options struct {
 
 // New создаёт сервер с указанными параметрами.
 //
-// До вызова Serve сервер не слушает ни одного сокета.
+// Прослушивающие сокеты открываются до сброса привилегий.
 func New(opts Options) (*Server, error) {
 	if opts.Config == nil {
 		return nil, errors.New("no configuration given")
@@ -128,18 +128,16 @@ func New(opts Options) (*Server, error) {
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
 
 	if err := srv.applyConfig(opts.Config); err != nil {
+		srv.cancel()
 		return nil, err
 	}
 
-	if opts.Workers > 0 {
-		listeners, err := listen(configListenFrom(opts.Config), opts.Workers, opts.Config.ReuseAddr)
-		if err != nil {
-			return nil, err
-		}
-		srv.listeners = listeners
-	} else {
-		srv.listeners = &listenerSet{}
+	listeners, err := listen(configListenFrom(opts.Config), opts.Workers, opts.Config.ReuseAddr)
+	if err != nil {
+		srv.cancel()
+		return nil, err
 	}
+	srv.listeners = listeners
 
 	srv.udp = newUDPManager(srv)
 	srv.udp.socketLimit.Store(int64(opts.Config.UDPMaxSockets))
@@ -150,7 +148,7 @@ func New(opts Options) (*Server, error) {
 func (s *Server) applyConfig(cfg *config.Config) error {
 	rules := newRuleSet(cfg)
 
-	credentials, err := s.loadCredentials(cfg)
+	credentials, err := loadCredentials(cfg, s.logger)
 	if err != nil {
 		return err
 	}
@@ -208,11 +206,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			if ctx.Err() != nil || s.closed.Load() {
 				return nil
 			}
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			s.logger.Error("accept failed", "error", err.Error())
-			continue
+			return err
 		}
 
 		s.counters.Connection()

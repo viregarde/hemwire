@@ -161,6 +161,8 @@ type Config struct {
 	UDPConnectDst bool
 	// UDPMaxDestinations ограничивает число назначений одной ассоциации.
 	UDPMaxDestinations int
+	// UDPMaxResolved ограничивает число закреплённых пар домен/порт на ассоциацию.
+	UDPMaxResolved int
 	// UDPMaxSockets ограничивает общее число сокетов назначений сервера.
 	UDPMaxSockets int
 	// ReuseAddr включает SO_REUSEADDR на прослушивающих сокетах.
@@ -210,6 +212,7 @@ func Default() *Config {
 		UDPPortHigh:        0,
 		UDPConnectDst:      true,
 		UDPMaxDestinations: 256,
+		UDPMaxResolved:     256,
 		UDPMaxSockets:      4096,
 		MaxConnections:     32768,
 		MaxAuth:            runtime.GOMAXPROCS(0),

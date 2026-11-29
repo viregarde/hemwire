@@ -30,9 +30,18 @@ func TestParseOverloadRejectsNegativeLimits(t *testing.T) {
 	for _, text := range []string{
 		"max_connections: -1\n",
 		"max_auth: -1\n",
+		"udp:\n  max_resolved: -1\n",
 	} {
 		if err := parseStringError(t, text); !strings.Contains(err.Error(), "must not be negative") {
 			t.Errorf("error = %v, want negative overload limit", err)
+		}
+	}
+}
+
+func TestParseMaxResolved(t *testing.T) {
+	for yaml, want := range map[string]int{"": 256, "udp:\n  max_resolved: 0\n": 0, "udp:\n  max_resolved: 3\n": 3} {
+		if got := parseString(t, yaml).UDPMaxResolved; got != want {
+			t.Errorf("max_resolved = %d, want %d", got, want)
 		}
 	}
 }

@@ -20,7 +20,7 @@ import (
 )
 
 // version — версия сервера.
-const version = "1.8.0"
+const version = "1.9.0"
 
 // options — параметры командной строки сервера.
 type options struct {
@@ -73,6 +73,9 @@ func run() error {
 		return fmt.Errorf("configuration: %w", err)
 	}
 	if opts.checkConfig {
+		if err := server.ValidateCredentials(cfg); err != nil {
+			return fmt.Errorf("credentials: %w", err)
+		}
 		fmt.Printf("%s: configuration is valid\n", opts.configPath)
 		fmt.Printf("%s\n", cfg)
 		return nil
@@ -85,14 +88,6 @@ func run() error {
 		return err
 	}
 	defer logger.Close()
-
-	// Учётные данные конфигурации читаются заранее, чтобы отсутствующий
-	// файл был обнаружен до запуска сервера.
-	if len(cfg.PasswordFiles) > 0 {
-		if err := checkPasswordFiles(cfg); err != nil {
-			return err
-		}
-	}
 
 	if err := writePidFile(opts.pidFile); err != nil {
 		return err
@@ -117,6 +112,7 @@ func run() error {
 
 	// Привилегии сбрасываются после создания сокетов, чтобы сервер мог
 	// занять привилегированный порт.
+	defer srv.Close()
 	if err := dropPrivileges(cfg.UserUnprivileged); err != nil {
 		logger.Error("failed to drop the privileges", "error", err.Error())
 		return err
@@ -183,17 +179,6 @@ func run() error {
 			return nil
 		}
 	}
-}
-
-// checkPasswordFiles проверяет, что файлы с учётными данными конфигурации
-// доступны для чтения.
-func checkPasswordFiles(cfg *config.Config) error {
-	for _, path := range cfg.PasswordFiles {
-		if _, err := os.Stat(path); err != nil {
-			return fmt.Errorf("credential file %s: %w", path, err)
-		}
-	}
-	return nil
 }
 
 // writePidFile записывает идентификатор процесса в указанный файл.

@@ -7,6 +7,7 @@ import (
 
 	"hemwire/internal/auth/htpasswd"
 	"hemwire/internal/config"
+	"hemwire/internal/logging"
 )
 
 // credentialSet — неизменяемый снимок учётных данных конфигурации.
@@ -28,12 +29,18 @@ type credentialSet struct {
 	files []*htpasswd.File
 }
 
+// ValidateCredentials проверяет доступность и формат всех файлов без запуска сервера.
+func ValidateCredentials(cfg *config.Config) error {
+	_, err := loadCredentials(cfg, logging.NewDefault())
+	return err
+}
+
 // loadCredentials загружает учётные данные конфигурации.
 //
 // Файлы правил загружаются вместе с общими файлами: ошибка загрузки любого
 // файла отклоняет конфигурацию целиком, поэтому частично применённые
 // учётные данные не публикуются.
-func (s *Server) loadCredentials(cfg *config.Config) (*credentialSet, error) {
+func loadCredentials(cfg *config.Config, logger *logging.Logger) (*credentialSet, error) {
 	set := &credentialSet{
 		global: htpasswd.New(),
 		byRule: make(map[*config.Rule]*htpasswd.File),
@@ -46,7 +53,7 @@ func (s *Server) loadCredentials(cfg *config.Config) (*credentialSet, error) {
 	set.global = global
 	set.files = append(set.files, global)
 	for _, warning := range global.Warnings() {
-		s.logger.Warn("htpasswd warning", "file", strings.Join(global.Sources(), ","), "warning", warning)
+		logger.Warn("htpasswd warning", "file", strings.Join(global.Sources(), ","), "warning", warning)
 	}
 
 	for _, rule := range cfg.SocksRules {
@@ -60,7 +67,7 @@ func (s *Server) loadCredentials(cfg *config.Config) (*credentialSet, error) {
 		set.byRule[rule] = files
 		set.files = append(set.files, files)
 		for _, warning := range files.Warnings() {
-			s.logger.Warn("htpasswd warning", "file", strings.Join(files.Sources(), ","), "warning", warning)
+			logger.Warn("htpasswd warning", "file", strings.Join(files.Sources(), ","), "warning", warning)
 		}
 	}
 	return set, nil
