@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -45,8 +46,11 @@ func authMethodName(m socks.AuthMethod) string {
 //
 // Функция вызывается на первом этапе согласования, когда правило ещё не
 // выбрано.
-func (s *Server) authenticatePrimary(user, password string) error {
-	credentials := s.passwords.Load()
+func (s *Server) authenticatePrimary(credentials *credentialSet, user, password string) error {
+	if !s.acquireAuth() {
+		return errors.New("too many concurrent authentications")
+	}
+	defer s.releaseAuth()
 	return credentials.verifyPrimary(user, password)
 }
 
@@ -54,13 +58,16 @@ func (s *Server) authenticatePrimary(user, password string) error {
 //
 // Функция вызывается после выбора правила: она подтверждает, что пароль
 // действителен для этого правила, а не только для объединённого набора.
-func (s *Server) authenticateRule(rule *config.Rule, user, password string) error {
-	credentials := s.passwords.Load()
+func (s *Server) authenticateRule(credentials *credentialSet, rule *config.Rule, user, password string) error {
 	if !credentials.hasRuleOverride(rule) {
 		// Правило не задаёт собственных файлов: действуют общие файлы,
 		// и первичная проверка уже подтвердила пароль.
 		return nil
 	}
+	if !s.acquireAuth() {
+		return errors.New("too many concurrent authentications")
+	}
+	defer s.releaseAuth()
 	return credentials.verifyRule(rule, user, password)
 }
 
@@ -85,23 +92,36 @@ func userAllowed(rule *config.Rule, user string) bool {
 // Соединение учитывается в списке активных сессий: при остановке сервера
 // оно закрывается вместе с клиентским, иначе передача данных продолжила бы
 // ждать ответа назначения.
-func (s *Server) dialTarget(addresses []netip.AddrPort, timeout time.Duration) (net.Conn, error) {
+func (s *Server) dialTarget(addresses []netip.AddrPort, timeout time.Duration, cfg *config.Config) (net.Conn, error) {
 	if len(addresses) == 0 {
 		return nil, errors.New("no destination")
 	}
+	if timeout < 0 {
+		return nil, context.DeadlineExceeded
+	}
 
-	// Предельное время общее для всех попыток: недоступность первого адреса
-	// не должна съедать время, отведённое на остальные.
-	deadline := time.Now().Add(timeout)
+	// Нулевой таймаут означает отсутствие предельного времени, но не отменяет
+	// контекст сервера: остановка всегда прерывает текущее подключение.
+	ctx := s.ctx
+	cancel := context.CancelFunc(func() {})
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(s.ctx, timeout)
+	}
+	defer cancel()
+
 	var lastErr error
 	for _, address := range addresses {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if err := ctx.Err(); err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
 			break
 		}
-		conn, err := s.dialAddress(address, remaining)
+		conn, err := s.dialAddress(ctx, address, cfg)
 		if err == nil {
-			s.trackConn(conn)
+			if !s.trackConn(conn) {
+				return nil, net.ErrClosed
+			}
 			return conn, nil
 		}
 		lastErr = err
@@ -113,25 +133,23 @@ func (s *Server) dialTarget(addresses []netip.AddrPort, timeout time.Duration) (
 }
 
 // dialAddress устанавливает соединение с одним адресом.
-func (s *Server) dialAddress(address netip.AddrPort, timeout time.Duration) (net.Conn, error) {
-	dialer := net.Dialer{
-		Timeout: timeout,
-	}
+func (s *Server) dialAddress(ctx context.Context, address netip.AddrPort, cfg *config.Config) (net.Conn, error) {
+	dialer := net.Dialer{}
 	target := net.JoinHostPort(address.Addr().String(), fmt.Sprint(address.Port()))
-	if local := s.localAddress(target); local != nil {
+	if local := s.localAddress(target, cfg); local != nil {
 		dialer.LocalAddr = local
 	}
-	return dialer.Dial("tcp", target)
+	return dialer.DialContext(ctx, "tcp", target)
 }
 
 // localAddress возвращает локальный адрес для исходящего соединения или
 // nil, если его должен выбрать ядро.
-func (s *Server) localAddress(destination string) net.Addr {
-	external := s.cfg.Load().External
+func (s *Server) localAddress(destination string, cfg *config.Config) net.Addr {
+	external := cfg.External
 	if len(external) == 0 {
 		return nil
 	}
-	rotation := s.cfg.Load().ExternalRotation
+	rotation := cfg.ExternalRotation
 	switch rotation {
 	case "same-same":
 		// Используется адрес, к которому подключился клиент, но здесь он

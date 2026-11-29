@@ -184,7 +184,7 @@ func (rs *ruleSet) matchSocksAddress(info requestInfo, addr netip.Addr) decision
 // Функция возвращает false, если достигнут предел сессий правила или если
 // ограничение частоты правила отклоняет сессию.
 func (rs *ruleSet) acquire(rule *config.Rule) bool {
-	if rule == nil {
+	if rule == nil || (rule.MaxSessions <= 0 && (rule.Throttle <= 0 || rule.ThrottleInterval <= 0)) {
 		return true
 	}
 	rs.mu.Lock()
@@ -207,13 +207,15 @@ func (rs *ruleSet) acquire(rule *config.Rule) bool {
 		}
 		state.count++
 	}
-	rs.sessions[rule]++
+	if rule.MaxSessions > 0 {
+		rs.sessions[rule]++
+	}
 	return true
 }
 
 // release возвращает место сессии по правилу.
 func (rs *ruleSet) release(rule *config.Rule) {
-	if rule == nil {
+	if rule == nil || rule.MaxSessions <= 0 {
 		return
 	}
 	rs.mu.Lock()

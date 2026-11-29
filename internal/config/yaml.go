@@ -46,6 +46,10 @@ type rawSettings struct {
 	User rawUser `yaml:"user"`
 	// MaxSessions — предел числа одновременных сессий.
 	MaxSessions int `yaml:"max_sessions"`
+	// MaxConnections — предел числа обслуживаемых клиентских соединений.
+	MaxConnections *int `yaml:"max_connections"`
+	// MaxAuth — предел одновременных проверок учётных данных.
+	MaxAuth *int `yaml:"max_auth"`
 }
 
 // rawLog — параметры журналирования в YAML.
@@ -88,18 +92,19 @@ type rawListen struct {
 
 // rawTimeouts — таймауты сервера в YAML.
 type rawTimeouts struct {
+	// Указатели отличают отсутствующее поле от явно заданного нуля.
 	// Negotiate — время согласования сессии.
-	Negotiate int `yaml:"negotiate"`
+	Negotiate *int `yaml:"negotiate"`
 	// Connect — время установки соединения с назначением.
-	Connect int `yaml:"connect"`
+	Connect *int `yaml:"connect"`
 	// IO — время простоя установленной сессии.
-	IO int `yaml:"io"`
+	IO *int `yaml:"io"`
 	// IOTCP — время простоя сессии TCP.
-	IOTCP int `yaml:"io_tcp"`
+	IOTCP *int `yaml:"io_tcp"`
 	// IOUDP — время простоя сессии UDP.
-	IOUDP int `yaml:"io_udp"`
+	IOUDP *int `yaml:"io_udp"`
 	// TCPFinWait — время состояния FIN-WAIT-2.
-	TCPFinWait int `yaml:"tcp_fin_wait"`
+	TCPFinWait *int `yaml:"tcp_fin_wait"`
 }
 
 // rawUDP — параметры UDP в YAML.
@@ -108,6 +113,10 @@ type rawUDP struct {
 	PortRange string `yaml:"port_range"`
 	// ConnectDst — подключать ли исходящий сокет к назначению.
 	ConnectDst *bool `yaml:"connect_dst"`
+	// MaxDestinations — предел назначений одной ассоциации.
+	MaxDestinations *int `yaml:"max_destinations"`
+	// MaxSockets — общий предел сокетов назначений сервера.
+	MaxSockets *int `yaml:"max_sockets"`
 }
 
 // rawUser — пользователи сервера в YAML.
@@ -266,6 +275,8 @@ var configKeys = map[string]bool{
 	"udp":               true,
 	"user":              true,
 	"max_sessions":      true,
+	"max_connections":   true,
+	"max_auth":          true,
 	"client_rules":      true,
 	"socks_rules":       true,
 }
@@ -307,8 +318,10 @@ var timeoutKeys = map[string]bool{
 
 // udpKeys — допустимые ключи параметров UDP.
 var udpKeys = map[string]bool{
-	"port_range":  true,
-	"connect_dst": true,
+	"port_range":       true,
+	"connect_dst":      true,
+	"max_destinations": true,
+	"max_sockets":      true,
 }
 
 // userKeys — допустимые ключи пользователей.

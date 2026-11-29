@@ -4,6 +4,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// kernelActivitySupported сообщает, доступен ли системный счётчик активности.
+const kernelActivitySupported = true
+
 // Activity возвращает число переданных байтов соединения.
 //
 // Счётчики берутся из ядра: при передаче через splice(2) данные не проходят

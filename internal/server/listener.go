@@ -191,5 +191,14 @@ func (l *listenerSet) Close() error {
 		}
 	}
 	l.wg.Wait()
-	return firstErr
+	// Все производители завершены: соединения, которые Serve не успел
+	// зарегистрировать, остаются только в accepted и должны быть закрыты здесь.
+	for {
+		select {
+		case conn := <-l.accepted:
+			_ = conn.Close()
+		default:
+			return firstErr
+		}
+	}
 }

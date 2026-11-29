@@ -85,3 +85,27 @@ func TestConcurrentCounters(t *testing.T) {
 		t.Errorf("Active = %d, want 0", c.Active)
 	}
 }
+func TestBoundUDPCounter(t *testing.T) {
+	s := New()
+	counter := s.NewUDPCounter()
+	const goroutines = 16
+	const iterations = 1000
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				counter.UDPPacket()
+				counter.RuleBlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := s.Snapshot().UDPPackets; got != goroutines*iterations {
+		t.Fatalf("UDPPackets = %d, want %d", got, goroutines*iterations)
+	}
+	if got := s.Snapshot().RuleBlocks; got != goroutines*iterations {
+		t.Fatalf("RuleBlocks = %d, want %d", got, goroutines*iterations)
+	}
+}

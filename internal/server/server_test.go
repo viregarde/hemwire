@@ -2938,7 +2938,7 @@ func TestDialTargetFallsBackToNextAddress(t *testing.T) {
 	}
 
 	srv, _ := testServer(t, defaultConfig())
-	conn, err := srv.dialTarget(addresses, 5*time.Second)
+	conn, err := srv.dialTarget(addresses, 5*time.Second, defaultConfig())
 	if err != nil {
 		t.Fatalf("dialTarget: %v", err)
 	}
@@ -3527,4 +3527,99 @@ func udpDestinationCount(srv *Server) int {
 		assoc.mu.Unlock()
 	}
 	return count
+}
+
+// TestDialTargetWithoutTimeout проверяет, что нулевой таймаут не вычисляет
+// уже наступивший deadline и не отменяет попытку соединения.
+func TestDialTargetWithoutTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer listener.Close()
+
+	tcpAddr := listener.Addr().(*net.TCPAddr)
+	addr, ok := netip.AddrFromSlice(tcpAddr.IP)
+	if !ok {
+		t.Fatal("invalid listener address")
+	}
+	srv, _ := testServer(t, defaultConfig())
+	conn, err := srv.dialTarget([]netip.AddrPort{
+		netip.AddrPortFrom(addr.Unmap(), uint16(tcpAddr.Port)),
+	}, 0, defaultConfig())
+	if err != nil {
+		t.Fatalf("dialTarget without timeout: %v", err)
+	}
+	conn.Close()
+}
+
+// TestDialTargetUsesServerContext проверяет, что отсутствие числового таймаута
+// не отменяет завершение подключения по контексту сервера.
+func TestDialTargetUsesServerContext(t *testing.T) {
+	srv, _ := testServer(t, defaultConfig())
+	srv.cancel()
+	_, err := srv.dialTarget([]netip.AddrPort{
+		netip.MustParseAddrPort("127.0.0.1:9"),
+	}, 0, defaultConfig())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("dialTarget error = %v, want context.Canceled", err)
+	}
+}
+
+// TestServerCloseWithPendingBindWithoutTimeout проверяет, что остановка
+// закрывает listener, ожидающий участника без предельного времени.
+func TestServerCloseWithPendingBindWithoutTimeout(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Timeout.Connect = 0
+	srv, proxyAddr := testServer(t, cfg)
+	_, _, _ = bindRequest(t, proxyAddr, netip.AddrPort{})
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close is blocked in BIND Accept")
+	}
+}
+
+// TestServerCloseWithActiveBind проверяет, что принятый участник BIND
+// регистрируется и закрывается вместе с управляющим соединением.
+func TestServerCloseWithActiveBind(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Timeout.IO = 0
+	srv, proxyAddr := testServer(t, cfg)
+	_, reader, listenPort := bindRequest(t, proxyAddr, netip.AddrPort{})
+	peer, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort))
+	if err != nil {
+		t.Fatalf("Dial peer: %v", err)
+	}
+	defer peer.Close()
+	secondReply := make([]byte, 10)
+	if _, err := io.ReadFull(reader, secondReply); err != nil {
+		t.Fatalf("Read second reply: %v", err)
+	}
+	if secondReply[1] != byte(socks.RepSuccess) {
+		t.Fatalf("second reply code = %d, want 0", secondReply[1])
+	}
+	if _, err := peer.Write([]byte("ping")); err != nil {
+		t.Fatalf("Write peer: %v", err)
+	}
+	if _, err := io.ReadFull(reader, make([]byte, 4)); err != nil {
+		t.Fatalf("Read relayed data: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close waits for the unregistered BIND peer")
+	}
 }

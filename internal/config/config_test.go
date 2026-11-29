@@ -122,6 +122,23 @@ timeouts:
 	}
 }
 
+func TestParseTimeoutsExplicitZero(t *testing.T) {
+	cfg := parseString(t, `
+timeouts:
+  negotiate: 0
+  connect: 0
+  io: 0
+  io_tcp: 0
+  io_udp: 0
+  tcp_fin_wait: 0
+`)
+	if cfg.Timeout.Negotiate != 0 || cfg.Timeout.Connect != 0 ||
+		cfg.Timeout.IO != 0 || cfg.Timeout.IOTCP != 0 ||
+		cfg.Timeout.IOUDP != 0 || cfg.Timeout.TCPFinWait != 0 {
+		t.Fatalf("explicit zero timeouts were not preserved: %+v", cfg.Timeout)
+	}
+}
+
 func TestParseMethods(t *testing.T) {
 	cfg := parseString(t, "socks_auth: [username, none]\n")
 	if len(cfg.SocksAuth) != 2 || cfg.SocksAuth[0] != "username" || cfg.SocksAuth[1] != "none" {
@@ -370,12 +387,37 @@ socks_rules:
 }
 
 func TestParseUDP(t *testing.T) {
-	cfg := parseString(t, "udp:\n  port_range: 1024-65535\n  connect_dst: false\n")
+	cfg := parseString(t, "udp:\n  port_range: 1024-65535\n  connect_dst: false\n  max_destinations: 64\n  max_sockets: 1024\n")
 	if cfg.UDPPortLow != 1024 || cfg.UDPPortHigh != 65535 {
 		t.Errorf("udp port range = %d-%d, want 1024-65535", cfg.UDPPortLow, cfg.UDPPortHigh)
 	}
 	if cfg.UDPConnectDst {
 		t.Error("UDPConnectDst = true, want false")
+	}
+	if cfg.UDPMaxDestinations != 64 || cfg.UDPMaxSockets != 1024 {
+		t.Errorf("UDP limits = %d/%d, want 64/1024", cfg.UDPMaxDestinations, cfg.UDPMaxSockets)
+	}
+}
+
+func TestParseUDPLimitDefaultsAndZero(t *testing.T) {
+	defaults := parseString(t, "")
+	if defaults.UDPMaxDestinations != 256 || defaults.UDPMaxSockets != 4096 {
+		t.Fatalf("default UDP limits = %d/%d, want 256/4096", defaults.UDPMaxDestinations, defaults.UDPMaxSockets)
+	}
+	zero := parseString(t, "udp:\n  max_destinations: 0\n  max_sockets: 0\n")
+	if zero.UDPMaxDestinations != 0 || zero.UDPMaxSockets != 0 {
+		t.Fatalf("explicit zero UDP limits = %d/%d, want 0/0", zero.UDPMaxDestinations, zero.UDPMaxSockets)
+	}
+}
+
+func TestParseUDPRejectsNegativeLimits(t *testing.T) {
+	for _, text := range []string{
+		"udp:\n  max_destinations: -1\n",
+		"udp:\n  max_sockets: -1\n",
+	} {
+		if err := parseStringError(t, text); !strings.Contains(err.Error(), "must not be negative") {
+			t.Errorf("error = %v, want negative UDP limit", err)
+		}
 	}
 }
 

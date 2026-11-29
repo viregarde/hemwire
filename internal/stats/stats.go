@@ -34,6 +34,9 @@ type shard struct {
 	ruleBlocks atomic.Uint64
 	// udpPackets — количество перенаправленных пакетов UDP.
 	udpPackets atomic.Uint64
+	// Разделитель уменьшает false sharing соседних сегментов на типичной
+	// 64-байтной строке кэша.
+	_ [56]byte
 }
 
 // Counters — снимок значений счётчиков сервера.
@@ -67,9 +70,6 @@ type Stats struct {
 	mask uint64
 	// since — время запуска сервера.
 	since time.Time
-	// lastCPU — процессор, на котором последний раз работала вызывающая
-	// горутина. Используется для распределения обновлений по сегментам.
-	lastCPU atomic.Uint64
 	// nextCPU — счётчик для выдачи сегментов по кругу.
 	nextCPU atomic.Uint64
 }
@@ -100,6 +100,27 @@ func New() *Stats {
 func (s *Stats) shardFor() *shard {
 	seq := s.nextCPU.Add(1)
 	return &s.shards[seq&s.mask]
+}
+
+// UDPCounter — счётчик, закреплённый за одной UDP-ассоциацией.
+// Закрепление убирает глобальный выбор сегмента из пути каждого пакета.
+type UDPCounter struct {
+	shard *shard
+}
+
+// NewUDPCounter выделяет UDP-ассоциации постоянный сегмент счётчиков.
+func (s *Stats) NewUDPCounter() *UDPCounter {
+	return &UDPCounter{shard: s.shardFor()}
+}
+
+// UDPPacket учитывает перенаправленный пакет своей ассоциации.
+func (c *UDPCounter) UDPPacket() {
+	c.shard.udpPackets.Add(1)
+}
+
+// RuleBlock учитывает отклонённый пакет в закреплённом сегменте.
+func (c *UDPCounter) RuleBlock() {
+	c.shard.ruleBlocks.Add(1)
 }
 
 // Session учитывает установление сессии.

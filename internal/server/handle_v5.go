@@ -15,7 +15,8 @@ import (
 )
 
 // handleV5 обслуживает клиента, говорящего на SOCKS5.
-func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr, remotePort uint16, cfg *config.Config) {
+func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr, remotePort uint16, state *runtimeConfig) {
+	cfg := state.cfg
 	// Клиент предлагает поддерживаемые им методы аутентификации.
 	offered, err := socks.ReadGreeting(reader)
 	if err != nil {
@@ -54,7 +55,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		password = secret
 		// Первичная проверка идёт по объединённому набору файлов: на этом
 		// этапе ещё неизвестно, какое правило применится к запросу.
-		if err := s.authenticatePrimary(user, password); err != nil {
+		if err := s.authenticatePrimary(state.credentials, user, password); err != nil {
 			// Статус должен дойти до клиента до закрытия соединения.
 			_ = socks.WriteUsernamePasswordStatus(conn, false)
 			_ = socks.Flush(conn)
@@ -91,9 +92,9 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 	case socks.CmdConnect:
 		// Правила и резервы оцениваются для каждого адреса отдельно,
 		// поэтому проверка и установление соединения неразделимы.
-		s.handleConnect(conn, reader, req, plan, remote, remotePort, method, user, password, authenticated, cfg)
+		s.handleConnect(conn, reader, req, plan, remote, remotePort, method, user, password, authenticated, state)
 	case socks.CmdBind:
-		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user)
+		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user, state)
 		if !ok {
 			s.counters.RuleBlock()
 			s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
@@ -102,7 +103,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		}
 		// Пределы правила socks действуют и для команды BIND: место
 		// резервируется на одном снимке правил, на котором выбрано правило.
-		rules := s.rules.Load()
+		rules := state.rules
 		if !rules.acquire(decision.Rule) {
 			s.counters.RuleBlock()
 			s.logger.Warn("request rejected by session limit", "client", remote.String(),
@@ -111,12 +112,12 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		defer rules.release(decision.Rule)
-		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote) {
+		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote, state) {
 			return
 		}
 		s.handleBind(conn, reader, req, plan, remote, decision.Rule, cfg)
 	case socks.CmdUDPAssociate:
-		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user)
+		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user, state)
 		if !ok {
 			s.counters.RuleBlock()
 			s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
@@ -124,7 +125,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		// Пределы правила socks действуют и для команды UDP ASSOCIATE.
-		rules := s.rules.Load()
+		rules := state.rules
 		if !rules.acquire(decision.Rule) {
 			s.counters.RuleBlock()
 			s.logger.Warn("request rejected by session limit", "client", remote.String(),
@@ -133,7 +134,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		defer rules.release(decision.Rule)
-		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote) {
+		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote, state) {
 			return
 		}
 		s.handleUDPAssociate(conn, req, remote, remotePort, method, user, decision.Rule, cfg)
@@ -147,11 +148,11 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 // Правило с собственными файлами не принимает пароль, подтверждённый только
 // общими файлами: иначе ограничение правила обходилось бы паролем из
 // другого источника. Отказ отправляется клиенту до выполнения команды.
-func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password string, authenticated bool, remote netip.Addr) bool {
+func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password string, authenticated bool, remote netip.Addr, state *runtimeConfig) bool {
 	if !authenticated {
 		return true
 	}
-	if err := s.authenticateRule(rule, user, password); err != nil {
+	if err := s.authenticateRule(state.credentials, rule, user, password); err != nil {
 		s.counters.AuthFailure()
 		s.logger.Info("authentication failed", "client", remote.String(), "user", user,
 			"rule", ruleDescription(rule), "error", err.Error())
@@ -170,9 +171,9 @@ func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password st
 // Возвращается решение по первому разрешённому адресу. Если ни один адрес
 // не разрешён, возвращается решение по последнему совпавшему правилу —
 // оно объясняет причину отказа.
-func (s *Server) selectDecision(req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user string) (decision, bool) {
+func (s *Server) selectDecision(req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user string, state *runtimeConfig) (decision, bool) {
 	info := s.requestInfo(req, plan, remote, remotePort, method, user)
-	rules := s.rules.Load()
+	rules := state.rules
 
 	var last decision
 	for _, addr := range plan.addrs {
@@ -236,7 +237,7 @@ func (s *Server) evaluateRequest(req *socks.Request, remote netip.Addr, remotePo
 	if req.Command == socks.CmdUDPAssociate {
 		info.Protocol = config.ProtoUDP
 	}
-	return s.rules.Load().matchSocks(info)
+	return s.state.Load().rules.matchSocks(info)
 }
 
 // commandToConfig переводит команду SOCKS в тип конфигурации.
@@ -259,7 +260,8 @@ func commandToConfig(cmd socks.Command) config.Command {
 // оцениваются отдельно, и только разрешённый адрес используется для
 // установления соединения. Поэтому ограничение доступа нельзя обойти ни
 // указанием имени узла, ни перебором адресов ответа DNS.
-func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user, password string, authenticated bool, cfg *config.Config) {
+func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user, password string, authenticated bool, state *runtimeConfig) {
+	cfg := state.cfg
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
 	if !s.acquireSession() {
@@ -275,7 +277,7 @@ func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.R
 	// Снимок правил используется и для оценки, и для резервирования места:
 	// после перечитывания конфигурации счётчики относятся к прежним
 	// правилам, и освобождать место нужно в них же.
-	rules := s.rules.Load()
+	rules := state.rules
 	deadline := connectDeadline(cfg)
 
 	var lastErr error
@@ -292,7 +294,7 @@ func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.R
 		// RFC 1929, поэтому решение принимает флаг аутентификации, а не
 		// сам пароль.
 		if authenticated {
-			if err := s.authenticateRule(decision.Rule, user, password); err != nil {
+			if err := s.authenticateRule(state.credentials, decision.Rule, user, password); err != nil {
 				s.counters.AuthFailure()
 				s.logger.Info("authentication failed", "client", remote.String(), "user", user,
 					"rule", ruleDescription(decision.Rule), "error", err.Error())
@@ -312,7 +314,7 @@ func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.R
 
 		// Таймаут установки соединения: правило переопределяет общий.
 		addresses := []netip.AddrPort{netip.AddrPortFrom(addr, plan.port)}
-		target, err := s.dialTarget(addresses, candidateTimeout(decision.Rule, cfg, deadline))
+		target, err := s.dialTarget(addresses, candidateTimeout(decision.Rule, cfg, deadline), cfg)
 		if err != nil {
 			// Неудачная попытка не должна удерживать место в правиле.
 			rules.release(decision.Rule)
@@ -391,7 +393,7 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
 		return
 	}
-	defer listener.Close()
+	defer s.closeTrackedListener(listener)
 
 	bound := localAddrPortFrom(listener.Addr())
 	if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
@@ -418,6 +420,9 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 	peer, err := s.acceptBind(listener, expected, remote)
 	if err != nil {
 		s.logger.Debug("no peer connected for a bind request", "address", address, "error", err.Error())
+		return
+	}
+	if !s.trackConn(peer) {
 		return
 	}
 	defer s.closeTracked(peer)

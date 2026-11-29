@@ -7,7 +7,7 @@ import (
 )
 
 // fragTarget — назначение, используемое в тестах сборки фрагментов.
-var fragTarget = netip.MustParseAddrPort("192.0.2.1:53")
+var fragTarget = udpDestination{addr: netip.MustParseAddrPort("192.0.2.1:53")}
 
 func TestUDPReassemblerSingle(t *testing.T) {
 	r := newUDPReassembler()
@@ -138,5 +138,28 @@ func TestUDPReassemblerRejectsDuplicate(t *testing.T) {
 	// Повторный фрагмент с тем же номером отбрасывается.
 	if _, err := r.add(fragTarget, 1, []byte("one")); err == nil {
 		t.Error("expected an error for a duplicate fragment")
+	}
+}
+func TestUDPReassemblerSeparatesDomains(t *testing.T) {
+	r := newUDPReassembler()
+	first := udpDestination{addr: netip.AddrPortFrom(netip.Addr{}, 53), domain: "first.example"}
+	second := udpDestination{addr: netip.AddrPortFrom(netip.Addr{}, 53), domain: "second.example"}
+
+	if _, err := r.add(first, 1, []byte("first")); err != nil {
+		t.Fatalf("add first domain: %v", err)
+	}
+	payload, err := r.add(second, 0x81, []byte("second"))
+	if err != nil {
+		t.Fatalf("add second domain: %v", err)
+	}
+	if string(payload) != "second" {
+		t.Fatalf("second payload = %q, want second", payload)
+	}
+	payload, err = r.add(first, 0x82, []byte(" done"))
+	if err != nil {
+		t.Fatalf("finish first domain: %v", err)
+	}
+	if string(payload) != "first done" {
+		t.Fatalf("first payload = %q, want %q", payload, "first done")
 	}
 }

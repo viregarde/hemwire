@@ -63,10 +63,22 @@ func (raw *rawConfig) compile(path string) (*Config, error) {
 	if settings.UDP.ConnectDst != nil {
 		cfg.UDPConnectDst = *settings.UDP.ConnectDst
 	}
+	if settings.UDP.MaxDestinations != nil {
+		cfg.UDPMaxDestinations = *settings.UDP.MaxDestinations
+	}
+	if settings.UDP.MaxSockets != nil {
+		cfg.UDPMaxSockets = *settings.UDP.MaxSockets
+	}
 
 	cfg.UserPrivileged = settings.User.Privileged
 	cfg.UserUnprivileged = settings.User.Unprivileged
 	cfg.MaxSessions = settings.MaxSessions
+	if settings.MaxConnections != nil {
+		cfg.MaxConnections = *settings.MaxConnections
+	}
+	if settings.MaxAuth != nil {
+		cfg.MaxAuth = *settings.MaxAuth
+	}
 
 	clientRules, err := raw.compileRules(raw.ClientRules, ClientRule)
 	if err != nil {
@@ -170,26 +182,26 @@ func (raw *rawSettings) applyLog(dst *LogConfig) error {
 
 // apply переносит таймауты из представления файла в конфигурацию.
 //
-// Значение, равное нулю, означает «не задано», поэтому такие поля
-// сохраняют значение по умолчанию.
+// Отсутствующее поле сохраняет значение по умолчанию, а явно заданный ноль
+// отключает соответствующий таймаут.
 func (r rawTimeouts) apply(t *Timeout) {
-	if r.Negotiate != 0 {
-		t.Negotiate = r.Negotiate
+	if r.Negotiate != nil {
+		t.Negotiate = *r.Negotiate
 	}
-	if r.Connect != 0 {
-		t.Connect = r.Connect
+	if r.Connect != nil {
+		t.Connect = *r.Connect
 	}
-	if r.IO != 0 {
-		t.IO = r.IO
+	if r.IO != nil {
+		t.IO = *r.IO
 	}
-	if r.IOTCP != 0 {
-		t.IOTCP = r.IOTCP
+	if r.IOTCP != nil {
+		t.IOTCP = *r.IOTCP
 	}
-	if r.IOUDP != 0 {
-		t.IOUDP = r.IOUDP
+	if r.IOUDP != nil {
+		t.IOUDP = *r.IOUDP
 	}
-	if r.TCPFinWait != 0 {
-		t.TCPFinWait = r.TCPFinWait
+	if r.TCPFinWait != nil {
+		t.TCPFinWait = *r.TCPFinWait
 	}
 }
 

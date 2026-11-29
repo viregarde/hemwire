@@ -2,8 +2,8 @@
 //
 // При передаче между двумя TCP-соединениями на Linux используется
 // splice(2), которая переносит данные между сокетами без копирования через
-// адресное пространство процесса. Там, где splice недоступна, данные
-// копируются через буферы, взятые из пула.
+// адресное пространство процесса. На не-Linux платформах данные копируются
+// через буферы, взятые из пула.
 package relay
 
 import (
@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -66,26 +67,73 @@ const (
 	ToTarget
 )
 
+// copyActivity хранит время последнего чтения copy-пути.
+type copyActivity struct {
+	last atomic.Int64
+}
+
+// newCopyActivity создаёт счётчик активности с текущей отметкой времени.
+func newCopyActivity() *copyActivity {
+	a := &copyActivity{}
+	a.last.Store(time.Now().UnixNano())
+	return a
+}
+
+// touch отмечает фактически прочитанные данные.
+func (a *copyActivity) touch() {
+	a.last.Store(time.Now().UnixNano())
+}
+
+// value возвращает монотонно меняющуюся отметку активности.
+func (a *copyActivity) value() uint64 {
+	return uint64(a.last.Load())
+}
+
 // copyBuffer копирует данные от src к dst через буфер из пула.
-func copyBuffer(dst io.Writer, src io.Reader) (int64, error) {
+// Ручной цикл намеренно скрывает ReaderFrom/WriterTo: иначе стандартная
+// библиотека обходит предоставленный буфер на fallback-пути TCPConn.
+func copyBuffer(dst io.Writer, src io.Reader, activity *copyActivity) (written int64, err error) {
 	buf := bufferPool.Get().(*[]byte)
 	defer bufferPool.Put(buf)
-	return io.CopyBuffer(dst, src, *buf)
+
+	for {
+		nr, readErr := src.Read(*buf)
+		if nr > 0 {
+			if activity != nil {
+				activity.touch()
+			}
+			nw, writeErr := dst.Write((*buf)[:nr])
+			if nw > 0 {
+				written += int64(nw)
+			}
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if nw != nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return written, nil
+			}
+			return written, readErr
+		}
+	}
 }
 
 // relay копирует данные от src к dst, пока источник не исчерпан.
-//
-// Передача без копирования используется, если оба соединения её
-// поддерживают.
-func relay(dst, src Conn) (int64, error) {
-	// TCP-соединение может читать из другого TCP-соединения без
-	// копирования данных через пользовательское пространство.
-	if d, ok := dst.(TCPConn); ok {
-		if s, ok := src.(TCPConn); ok {
+// Передача без копирования используется только там, где watcher может
+// получить активность из ядра; остальные пути идут через буфер из пула.
+func relay(dst, src Conn, zeroCopy bool, activity *copyActivity) (int64, error) {
+	if zeroCopy {
+		d, dok := dst.(TCPConn)
+		s, sok := src.(TCPConn)
+		if dok && sok {
 			return d.ReadFrom(s)
 		}
 	}
-	return copyBuffer(dst, src)
+	return copyBuffer(dst, src, activity)
 }
 
 // Activity — соединение, умеющее сообщать о переданных байтах.
@@ -121,45 +169,57 @@ type Counter interface {
 func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 	var result Result
 
-	// Таймаут простоя обновляется, пока сессия активна.
-	stopRefresh := make(chan struct{})
-	if timeout > 0 {
-		go refreshDeadlines(client, target, timeout, stopRefresh)
-		defer close(stopRefresh)
+	// На Linux оба TCP-соединения сохраняют путь splice. На остальных
+	// платформах копирование через пул даёт наблюдаемую активность.
+	zeroCopy := kernelActivitySupported
+	if zeroCopy {
+		_, clientTCP := client.(TCPConn)
+		_, targetTCP := target.(TCPConn)
+		zeroCopy = clientTCP && targetTCP
 	}
 
-	// Сторож следит за передачей данных: предельное время чтения не
-	// действует, пока чтение выполняется внутри splice(2), поэтому простой
-	// сессии определяется по счётчикам ядра.
-	stopWatch := make(chan struct{})
+	var activity *copyActivity
+	var stopWatch chan struct{}
 	if timeout > 0 {
-		go watchIdle(client, target, timeout, stopWatch)
+		activity = newCopyActivity()
+		stopWatch = make(chan struct{})
+		go watchIdle(client, target, timeout, stopWatch, activity, zeroCopy)
 		defer close(stopWatch)
 	}
 
 	done := make(chan struct{}, 2)
 
 	go func() {
-		n, err := relay(target, client)
+		n, err := relay(target, client, zeroCopy, activity)
 		result.BytesToTarget = n
 		result.ErrClient = err
 		if counter != nil {
 			counter.AddIn(n)
 		}
-		// Сообщаем назначению, что больше данных не будет.
-		_ = target.CloseWrite()
+		if err != nil {
+			// Не-EOF ошибка не является штатным half-close: второе направление
+			// закрывается, чтобы Relay не ждал его бесконечно.
+			_ = client.Close()
+			_ = target.Close()
+		} else {
+			_ = target.CloseWrite()
+		}
 		done <- struct{}{}
 	}()
 
 	go func() {
-		n, err := relay(client, target)
+		n, err := relay(client, target, zeroCopy, activity)
 		result.BytesToClient = n
 		result.ErrTarget = err
 		if counter != nil {
 			counter.AddOut(n)
 		}
-		// Сообщаем клиенту, что больше данных не будет.
-		_ = client.CloseWrite()
+		if err != nil {
+			_ = client.Close()
+			_ = target.Close()
+		} else {
+			_ = client.CloseWrite()
+		}
 		done <- struct{}{}
 	}()
 
@@ -174,13 +234,9 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 }
 
 // watchIdle закрывает соединения сессии, если данные не передаются дольше
-// заданного времени.
-//
-// Передача через splice(2) выполняется внутри ядра, поэтому предельное
-// время чтения не срабатывает, пока чтение блокировано. Наблюдение за
-// счётчиками ядра позволяет заметить простой независимо от способа
-// передачи.
-func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{}) {
+// заданного времени. Для splice используются счётчики ядра, а для copy-пути —
+// отметки фактических чтений. Один ticker обслуживает оба направления.
+func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{}, activity *copyActivity, zeroCopy bool) {
 	interval := timeout / 4
 	if interval < 250*time.Millisecond {
 		interval = 250 * time.Millisecond
@@ -189,28 +245,39 @@ func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{})
 	defer ticker.Stop()
 
 	var last uint64
-	var known bool
+	known := false
 	lastChange := time.Now()
 
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
-			current, ok := sessionActivity(client, target)
-			if !ok {
-				// Счётчики недоступны: простой определяется предельным
-				// временем чтения.
-				continue
+		case now := <-ticker.C:
+			var current uint64
+			if zeroCopy {
+				value, ok := sessionActivity(client, target)
+				if ok {
+					current = value
+				} else {
+					// Сбой TCP_INFO не должен пожизненно продлевать сессию.
+					current = last
+				}
+			} else {
+				current = activity.value()
 			}
-			if !known || current != last {
+			if !known {
 				known = true
 				last = current
-				lastChange = time.Now()
+				lastChange = now
 				continue
 			}
-			if time.Since(lastChange) >= timeout {
-				// Закрытие разблокирует чтение внутри splice(2).
+			if current != last {
+				last = current
+				lastChange = now
+				continue
+			}
+			if now.Sub(lastChange) >= timeout {
+				// Close разблокирует как splice, так и обычное чтение.
 				_ = client.Close()
 				_ = target.Close()
 				return
@@ -220,47 +287,21 @@ func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{})
 }
 
 // sessionActivity возвращает суммарное число переданных байтов сессии.
-//
-// Возвращает false, если счётчики недоступны.
+// Возвращает false, если счётчик недоступен хотя бы у одного соединения.
 func sessionActivity(conns ...Conn) (uint64, bool) {
 	var total uint64
-	known := false
 	for _, conn := range conns {
 		a, ok := conn.(Activity)
 		if !ok {
-			continue
+			return 0, false
 		}
 		value, ok := a.Activity()
 		if !ok {
-			continue
+			return 0, false
 		}
 		total += value
-		known = true
 	}
-	return total, known
-}
-
-// refreshDeadlines поддерживает предельное время соединений с запасом
-// относительно текущего, чтобы сессия с простоем закрывалась по истечении
-// таймаута.
-func refreshDeadlines(client, target Conn, timeout time.Duration, stop <-chan struct{}) {
-	interval := timeout / 3
-	if interval <= 0 {
-		interval = time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			deadline := time.Now().Add(timeout)
-			_ = client.SetReadDeadline(deadline)
-			_ = target.SetReadDeadline(deadline)
-		}
-	}
+	return total, true
 }
 
 // ErrClosed возвращается, когда соединение закрыто.
@@ -301,7 +342,7 @@ func (w *wrapConn) ReadFrom(r io.Reader) (int64, error) {
 	}); ok {
 		return rf.ReadFrom(r)
 	}
-	return copyBuffer(w.Conn, r)
+	return copyBuffer(w.Conn, r, nil)
 }
 
 // wrapTCPConn приводит TCP-соединение к интерфейсу Conn.
@@ -328,6 +369,6 @@ func (w *wrapTCPConn) ReadFrom(r io.Reader) (int64, error) {
 	case *net.TCPConn:
 		return w.TCPConn.ReadFrom(src)
 	default:
-		return copyBuffer(w.TCPConn, r)
+		return copyBuffer(w.TCPConn, r, nil)
 	}
 }

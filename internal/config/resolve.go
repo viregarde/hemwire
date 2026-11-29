@@ -68,6 +68,18 @@ func (c *Config) resolve() error {
 	if c.UDPPortLow != 0 && c.UDPPortHigh != 0 && c.UDPPortLow > c.UDPPortHigh {
 		c.UDPPortLow, c.UDPPortHigh = c.UDPPortHigh, c.UDPPortLow
 	}
+	if c.MaxConnections < 0 {
+		return fmt.Errorf("max_connections must not be negative")
+	}
+	if c.MaxAuth < 0 {
+		return fmt.Errorf("max_auth must not be negative")
+	}
+	if c.UDPMaxDestinations < 0 {
+		return fmt.Errorf("udp.max_destinations must not be negative")
+	}
+	if c.UDPMaxSockets < 0 {
+		return fmt.Errorf("udp.max_sockets must not be negative")
+	}
 	return nil
 }
 

@@ -218,6 +218,12 @@ func (l *Logger) Level() Level {
 	return l.level.Level()
 }
 
+// Enabled сообщает, будет ли запись указанного уровня обработана.
+// Позволяет не вычислять дорогие аргументы на отключённом уровне.
+func (l *Logger) Enabled(level Level) bool {
+	return l.inner.Enabled(context.Background(), level)
+}
+
 // Debug записывает сообщение на отладочном уровне.
 func (l *Logger) Debug(msg string, args ...any) {
 	l.inner.Debug(msg, args...)

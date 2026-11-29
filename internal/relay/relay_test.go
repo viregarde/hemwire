@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -453,5 +454,61 @@ func TestRelayActiveSessionNotClosed(t *testing.T) {
 	// досрочно.
 	if elapsed < 2*time.Second {
 		t.Errorf("the session lasted %v, want about 3s", elapsed)
+	}
+}
+
+// TestRelayCopyIdleTimeout проверяет таймаут на пути копирования без
+// поддержки счётчиков ядра. net.Pipe также не имеет splice fast path.
+func TestRelayCopyIdleTimeout(t *testing.T) {
+	client, clientPeer := net.Pipe()
+	target, targetPeer := net.Pipe()
+	defer clientPeer.Close()
+	defer targetPeer.Close()
+
+	done := make(chan Result, 1)
+	start := time.Now()
+	go func() {
+		done <- Relay(Wrap(client), Wrap(target), 200*time.Millisecond, nil)
+	}()
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("copy session lasted %v, want about 200ms", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("copy session did not expire")
+	}
+}
+
+// readErrorConn возвращает заданную не-EOF ошибку из первого чтения.
+type readErrorConn struct {
+	net.Conn
+	err error
+}
+
+func (c *readErrorConn) Read([]byte) (int, error) {
+	return 0, c.err
+}
+
+// TestRelayStopsBothDirectionsOnError проверяет, что ошибка одного направления
+// не оставляет Relay ожидающим бесконечное чтение второго.
+func TestRelayStopsBothDirectionsOnError(t *testing.T) {
+	client, clientPeer := net.Pipe()
+	target, targetPeer := net.Pipe()
+	defer clientPeer.Close()
+	defer targetPeer.Close()
+	injected := errors.New("injected read error")
+
+	done := make(chan Result, 1)
+	go func() {
+		done <- Relay(Wrap(&readErrorConn{Conn: client, err: injected}), Wrap(target), 0, nil)
+	}()
+	select {
+	case result := <-done:
+		if !errors.Is(result.ErrClient, injected) {
+			t.Fatalf("ErrClient = %v, want injected error", result.ErrClient)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Relay waits for the second direction after a fatal error")
 	}
 }

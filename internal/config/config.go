@@ -6,6 +6,7 @@ package config
 
 import (
 	"fmt"
+	"runtime"
 	"time"
 )
 
@@ -158,6 +159,10 @@ type Config struct {
 	// UDPConnectDst включает соединение исходящего UDP-сокета с
 	// назначением.
 	UDPConnectDst bool
+	// UDPMaxDestinations ограничивает число назначений одной ассоциации.
+	UDPMaxDestinations int
+	// UDPMaxSockets ограничивает общее число сокетов назначений сервера.
+	UDPMaxSockets int
 	// ReuseAddr включает SO_REUSEADDR на прослушивающих сокетах.
 	ReuseAddr bool
 	// SamePort заставляет сервер использовать тот же исходный порт, что и
@@ -173,6 +178,11 @@ type Config struct {
 	SocksRules []*Rule
 	// MaxSessions ограничивает общее число одновременных сессий.
 	MaxSessions int
+	// MaxConnections ограничивает число обслуживаемых клиентских соединений,
+	// включая ещё не завершившие согласование.
+	MaxConnections int
+	// MaxAuth ограничивает число одновременных проверок учётных данных.
+	MaxAuth int
 	// Warnings — предупреждения, собранные при разборе конфигурации.
 	Warnings []string
 }
@@ -196,9 +206,13 @@ func Default() *Config {
 			IOTCP:     0,
 			IOUDP:     86400,
 		},
-		UDPPortLow:       0,
-		UDPPortHigh:      0,
-		UDPConnectDst:    true,
-		UserUnprivileged: "",
+		UDPPortLow:         0,
+		UDPPortHigh:        0,
+		UDPConnectDst:      true,
+		UDPMaxDestinations: 256,
+		UDPMaxSockets:      4096,
+		MaxConnections:     32768,
+		MaxAuth:            runtime.GOMAXPROCS(0),
+		UserUnprivileged:   "",
 	}
 }

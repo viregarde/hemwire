@@ -25,6 +25,23 @@ const (
 // errFragInvalid — фрагмент не относится к собираемой последовательности.
 var errFragInvalid = errors.New("invalid UDP fragment")
 
+// udpDestination однозначно определяет назначение SOCKS UDP-запроса.
+// Для домена addr содержит только порт, а domain — нормализованное имя.
+type udpDestination struct {
+	addr     netip.AddrPort
+	domain   string
+	isDomain bool
+}
+
+// udpDestinationOf возвращает канонический ключ назначения запроса.
+func udpDestinationOf(request *socks.UDPRequest) udpDestination {
+	dst := netip.AddrPortFrom(request.Dst.Addr().Unmap(), request.Dst.Port())
+	if request.DstDomain != "" {
+		return udpDestination{addr: dst, domain: socks.NormalizeDomain(request.DstDomain), isDomain: true}
+	}
+	return udpDestination{addr: dst}
+}
+
 // udpFragQueue — очередь фрагментов одной датаграммы.
 type udpFragQueue struct {
 	// fragments — фрагменты по номеру; индекс равен номеру фрагмента.
@@ -43,8 +60,8 @@ type udpFragQueue struct {
 // датаграмму, фрагменты которой пришли с одного адреса и порта клиента.
 type udpReassembler struct {
 	mu sync.Mutex
-	// queues — очереди фрагментов по назначению.
-	queues map[netip.AddrPort]*udpFragQueue
+	// queues — очереди фрагментов по назначению, включая доменное имя.
+	queues map[udpDestination]*udpFragQueue
 	// now — функция получения текущего времени; она заменяется в тестах.
 	now func() time.Time
 }
@@ -52,7 +69,7 @@ type udpReassembler struct {
 // newUDPReassembler создаёт сборщик фрагментов.
 func newUDPReassembler() *udpReassembler {
 	return &udpReassembler{
-		queues: make(map[netip.AddrPort]*udpFragQueue),
+		queues: make(map[udpDestination]*udpFragQueue),
 		now:    time.Now,
 	}
 }
@@ -62,7 +79,7 @@ func newUDPReassembler() *udpReassembler {
 // Возвращаемая полезная нагрузка непуста, только когда датаграмма собрана
 // целиком. Фрагмент, не относящийся к последовательности, отбрасывается с
 // ошибкой.
-func (r *udpReassembler) add(dst netip.AddrPort, frag byte, data []byte) ([]byte, error) {
+func (r *udpReassembler) add(dst udpDestination, frag byte, data []byte) ([]byte, error) {
 	// Фрагмент с номером ноль и без признака конца — обычная датаграмма.
 	if frag == socks.UDPFrag {
 		return data, nil

@@ -23,7 +23,14 @@ func (s *Server) listenBind(conn net.Conn) (net.Listener, error) {
 			host = "::"
 		}
 	}
-	return net.Listen(network, fmt.Sprintf("%s:0", host))
+	listener, err := net.Listen(network, fmt.Sprintf("%s:0", host))
+	if err != nil {
+		return nil, err
+	}
+	if !s.trackBindListener(listener) {
+		return nil, net.ErrClosed
+	}
+	return listener, nil
 }
 
 // acceptBind принимает соединение для запроса BIND.

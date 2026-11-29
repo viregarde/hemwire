@@ -21,17 +21,22 @@ import (
 	"hemwire/internal/stats"
 )
 
+// runtimeConfig — одно неизменяемое поколение рабочей конфигурации.
+// Все объекты публикуются одним указателем, чтобы одно согласование не
+// комбинировало правила и учётные данные разных версий.
+type runtimeConfig struct {
+	cfg         *config.Config
+	rules       *ruleSet
+	credentials *credentialSet
+}
+
 // Server — работающий SOCKS-сервер.
 //
 // Конфигурацию сервера можно заменить во время работы, что позволяет
 // перечитать файл конфигурации, не разрывая уже установленные сессии.
 type Server struct {
-	// cfg хранит конфигурацию сервера.
-	cfg atomic.Pointer[config.Config]
-	// rules хранит правила конфигурации.
-	rules atomic.Pointer[ruleSet]
-	// passwords хранит учётные данные конфигурации.
-	passwords atomic.Pointer[credentialSet]
+	// state хранит текущее поколение конфигурации, правил и учётных данных.
+	state atomic.Pointer[runtimeConfig]
 
 	// logger — журнал работы сервера.
 	logger *logging.Logger
@@ -45,7 +50,7 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// wg отслеживает работающие сессии.
+	// wg отслеживает работающие handlers клиентских соединений.
 	wg sync.WaitGroup
 
 	// connMu защищает список соединений.
@@ -54,12 +59,21 @@ type Server struct {
 	// назначениями. При остановке сервера они закрываются, чтобы сессии
 	// завершились, а не ждали бесконечно.
 	conns map[net.Conn]struct{}
+	// bindListeners — слушатели ожидающих участников BIND.
+	bindListeners map[net.Listener]struct{}
 
 	// activeSessions — число одновременных сессий.
 	activeSessions atomic.Int64
 	// maxSessions — предел числа одновременных сессий. Ноль означает, что
 	// ограничения нет.
 	maxSessions atomic.Int64
+	// activeConnections и maxConnections ограничивают все handlers, включая
+	// ожидающие согласование соединения.
+	activeConnections atomic.Int64
+	maxConnections    atomic.Int64
+	// activeAuth и maxAuth ограничивают дорогие проверки учётных данных.
+	activeAuth atomic.Int64
+	maxAuth    atomic.Int64
 
 	// udp отслеживает активные UDP-ассоциации.
 	udp *udpManager
@@ -70,6 +84,10 @@ type Server struct {
 
 	// closed сообщает, был ли сервер закрыт.
 	closed atomic.Bool
+	// closeDone завершает ожидание повторных и конкурентных вызовов Close.
+	closeDone chan struct{}
+	// closeErr публикуется закрытием closeDone.
+	closeErr error
 }
 
 // Options — параметры сервера.
@@ -100,10 +118,12 @@ func New(opts Options) (*Server, error) {
 	}
 
 	srv := &Server{
-		logger:   logger,
-		counters: stats.New(),
-		conns:    make(map[net.Conn]struct{}),
-		resolver: opts.Resolver,
+		logger:        logger,
+		counters:      stats.New(),
+		conns:         make(map[net.Conn]struct{}),
+		bindListeners: make(map[net.Listener]struct{}),
+		resolver:      opts.Resolver,
+		closeDone:     make(chan struct{}),
 	}
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
 
@@ -122,6 +142,7 @@ func New(opts Options) (*Server, error) {
 	}
 
 	srv.udp = newUDPManager(srv)
+	srv.udp.socketLimit.Store(int64(opts.Config.UDPMaxSockets))
 	return srv, nil
 }
 
@@ -134,12 +155,15 @@ func (s *Server) applyConfig(cfg *config.Config) error {
 		return err
 	}
 
-	s.cfg.Store(cfg)
-	s.rules.Store(rules)
-	s.passwords.Store(credentials)
+	s.state.Store(&runtimeConfig{cfg: cfg, rules: rules, credentials: credentials})
+	if s.udp != nil {
+		s.udp.socketLimit.Store(int64(cfg.UDPMaxSockets))
+	}
 	// Предел сессий применяется сразу: перечитывание конфигурации не
 	// должно оставлять сервер со старым ограничением.
 	s.maxSessions.Store(int64(cfg.MaxSessions))
+	s.maxConnections.Store(int64(cfg.MaxConnections))
+	s.maxAuth.Store(int64(cfg.MaxAuth))
 	return nil
 }
 
@@ -156,7 +180,7 @@ func (s *Server) Reload(cfg *config.Config) error {
 
 // Config возвращает конфигурацию сервера.
 func (s *Server) Config() *config.Config {
-	return s.cfg.Load()
+	return s.state.Load().cfg
 }
 
 // Stats возвращает статистику сервера.
@@ -192,11 +216,12 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 
 		s.counters.Connection()
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.handle(conn)
-		}()
+		if !s.startHandler(conn) {
+			if s.closed.Load() {
+				return nil
+			}
+			continue
+		}
 	}
 }
 
@@ -205,36 +230,82 @@ func (s *Server) Serve(ctx context.Context) error {
 // Новые соединения перестают приниматься, а установленные сессии закрываются:
 // иначе сервер ждал бы окончания сессий, которые могут длиться бесконечно.
 func (s *Server) Close() error {
-	if s.closed.Swap(true) {
-		return nil
+	if !s.closed.CompareAndSwap(false, true) {
+		<-s.closeDone
+		return s.closeErr
 	}
+	defer close(s.closeDone)
 	s.cancel()
 	err := s.listeners.Close()
 	s.udp.close()
-	s.closeConns()
+	s.closeResources()
 	s.wg.Wait()
+	s.closeErr = err
 	return err
 }
 
-// closeConns закрывает соединения активных сессий.
-func (s *Server) closeConns() {
+// closeResources закрывает все зарегистрированные соединения и слушатели BIND.
+// После установки closed новые ресурсы не регистрируются, поэтому снимок полон.
+func (s *Server) closeResources() {
 	s.connMu.Lock()
 	conns := make([]net.Conn, 0, len(s.conns))
 	for conn := range s.conns {
 		conns = append(conns, conn)
+	}
+	listeners := make([]net.Listener, 0, len(s.bindListeners))
+	for listener := range s.bindListeners {
+		listeners = append(listeners, listener)
 	}
 	s.connMu.Unlock()
 
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
+	for _, listener := range listeners {
+		_ = listener.Close()
+	}
+}
+
+// startHandler регистрирует соединение и запускает его обработчик.
+// Add выполняется под тем же mutex, который проверяет closed: после начала
+// закрытия новый Add не может конкурировать с финальным Wait.
+func (s *Server) startHandler(conn net.Conn) bool {
+	s.connMu.Lock()
+	if s.closed.Load() {
+		s.connMu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	if !s.acquireConnection() {
+		s.connMu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	s.conns[conn] = struct{}{}
+	s.wg.Add(1)
+	s.connMu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		defer s.untrackConn(conn)
+		defer s.releaseConnection()
+		s.handle(conn)
+	}()
+	return true
 }
 
 // trackConn добавляет соединение в список активных сессий.
-func (s *Server) trackConn(conn net.Conn) {
+// Возвращает false и закрывает соединение, если сервер уже остановлен.
+func (s *Server) trackConn(conn net.Conn) bool {
 	s.connMu.Lock()
+	if s.closed.Load() {
+		s.connMu.Unlock()
+		_ = conn.Close()
+		return false
+	}
 	s.conns[conn] = struct{}{}
 	s.connMu.Unlock()
+	return true
 }
 
 // untrackConn убирает соединение из списка активных сессий.
@@ -251,11 +322,33 @@ func (s *Server) closeTracked(conn net.Conn) {
 	_ = conn.Close()
 }
 
+// trackBindListener регистрирует слушатель ожидающего BIND.
+func (s *Server) trackBindListener(listener net.Listener) bool {
+	s.connMu.Lock()
+	if s.closed.Load() {
+		s.connMu.Unlock()
+		_ = listener.Close()
+		return false
+	}
+	s.bindListeners[listener] = struct{}{}
+	s.connMu.Unlock()
+	return true
+}
+
+// closeTrackedListener закрывает и удаляет слушатель BIND.
+func (s *Server) closeTrackedListener(listener net.Listener) {
+	s.connMu.Lock()
+	delete(s.bindListeners, listener)
+	s.connMu.Unlock()
+	_ = listener.Close()
+}
+
 // handle обслуживает одно клиентское соединение.
 func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
 
-	cfg := s.cfg.Load()
+	state := s.state.Load()
+	cfg := state.cfg
 
 	// Время состояния FIN-WAIT-2 задаётся для всех соединений сессии.
 	applyTCPFinWait(conn, cfg)
@@ -265,14 +358,10 @@ func (s *Server) handle(conn net.Conn) {
 	local = local.Unmap()
 	remotePort := uint16(conn.RemoteAddr().(*net.TCPAddr).Port)
 
-	// Клиентские правила решают, может ли клиент общаться с сервером.
-	s.trackConn(conn)
-	defer s.untrackConn(conn)
-
 	// Снимок правил используется и для оценки, и для резервирования места:
 	// после перечитывания конфигурации счётчики относятся к прежним
 	// правилам, и освобождать место нужно в них же.
-	rules := s.rules.Load()
+	rules := state.rules
 
 	// Клиентские правила решают, может ли клиент общаться с сервером.
 	decision := rules.matchClient(remote, remotePort, local)
@@ -305,9 +394,9 @@ func (s *Server) handle(conn net.Conn) {
 
 	switch version {
 	case socks.Version5:
-		s.handleV5(conn, reader, remote, remotePort, cfg)
+		s.handleV5(conn, reader, remote, remotePort, state)
 	case socks.Version4:
-		s.handleV4(conn, reader, remote, remotePort, cfg)
+		s.handleV4(conn, reader, remote, remotePort, state)
 	default:
 		s.logger.Debug("unknown protocol version", "client", remote.String(), "version", version)
 	}
@@ -338,6 +427,43 @@ func ruleDescription(rule *config.Rule) string {
 	return rule.String()
 }
 
+// acquireLimited атомарно резервирует место при положительном пределе.
+func acquireLimited(active *atomic.Int64, limit int64) bool {
+	if limit <= 0 {
+		active.Add(1)
+		return true
+	}
+	for {
+		current := active.Load()
+		if current >= limit {
+			return false
+		}
+		if active.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+// acquireConnection резервирует handler клиентского соединения.
+func (s *Server) acquireConnection() bool {
+	return acquireLimited(&s.activeConnections, s.maxConnections.Load())
+}
+
+// releaseConnection освобождает handler клиентского соединения.
+func (s *Server) releaseConnection() {
+	s.activeConnections.Add(-1)
+}
+
+// acquireAuth ограничивает параллелизм проверок паролей без очереди ожидания.
+func (s *Server) acquireAuth() bool {
+	return acquireLimited(&s.activeAuth, s.maxAuth.Load())
+}
+
+// releaseAuth освобождает место проверки пароля.
+func (s *Server) releaseAuth() {
+	s.activeAuth.Add(-1)
+}
+
 // acquireSession резервирует место для сессии.
 //
 // Возвращает false, если достигнут предел числа одновременных сессий.
@@ -345,20 +471,7 @@ func ruleDescription(rule *config.Rule) string {
 // обновляется сравнением и заменой, поэтому обслуживание сессий не
 // требует блокировок.
 func (s *Server) acquireSession() bool {
-	limit := s.maxSessions.Load()
-	if limit <= 0 {
-		s.activeSessions.Add(1)
-		return true
-	}
-	for {
-		current := s.activeSessions.Load()
-		if current >= limit {
-			return false
-		}
-		if s.activeSessions.CompareAndSwap(current, current+1) {
-			return true
-		}
-	}
+	return acquireLimited(&s.activeSessions, s.maxSessions.Load())
 }
 
 // releaseSession возвращает место сессии.
