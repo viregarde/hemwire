@@ -114,31 +114,7 @@ type requestInfo struct {
 // подошло, запрос блокируется.
 func (rs *ruleSet) matchSocks(info requestInfo) decision {
 	for _, rule := range rs.socksRules {
-		if !rule.From.MatchGeo(info.Src, "", rs.geo) {
-			continue
-		}
-		if !rule.FromPort.Match(info.SrcPort) {
-			continue
-		}
-		if !rule.To.MatchGeo(info.Dst, info.Host, rs.geo) {
-			continue
-		}
-		if !rule.ToPort.Match(info.DstPort) {
-			continue
-		}
-		if !rule.MatchesCommand(info.Command) {
-			continue
-		}
-		if !rule.MatchesProtocol(info.Protocol) {
-			continue
-		}
-		if !rule.MatchesProxyProtocol(info.ProxyProtocol) {
-			continue
-		}
-		if !rule.MatchesMethod(info.Method) {
-			continue
-		}
-		if !rule.MatchesUser(info.User) {
+		if !rs.ruleMatches(rule, info) {
 			continue
 		}
 		return decision{
@@ -150,6 +126,57 @@ func (rs *ruleSet) matchSocks(info requestInfo) decision {
 		}
 	}
 	return decision{Allowed: false}
+}
+
+// ruleMatches сообщает, подходит ли правило под запрос.
+//
+// Проверяются все условия правила: источник, назначение, порты, команда,
+// протоколы, метод аутентификации и пользователь.
+func (rs *ruleSet) ruleMatches(rule *config.Rule, info requestInfo) bool {
+	if !rule.From.MatchGeo(info.Src, "", rs.geo) {
+		return false
+	}
+	if !rule.FromPort.Match(info.SrcPort) {
+		return false
+	}
+	if !rule.To.MatchGeo(info.Dst, info.Host, rs.geo) {
+		return false
+	}
+	if !rule.ToPort.Match(info.DstPort) {
+		return false
+	}
+	if !rule.MatchesCommand(info.Command) {
+		return false
+	}
+	if !rule.MatchesProtocol(info.Protocol) {
+		return false
+	}
+	if !rule.MatchesProxyProtocol(info.ProxyProtocol) {
+		return false
+	}
+	if !rule.MatchesMethod(info.Method) {
+		return false
+	}
+	if !rule.MatchesUser(info.User) {
+		return false
+	}
+	return true
+}
+
+// matchSocksAddress оценивает правила socks для запроса с известным адресом
+// назначения.
+//
+// Запрос с именем узла проверяется для каждого разрешённого адреса:
+// правило, ограничивающее адрес или сеть, должно действовать на тот адрес,
+// с которым сервер действительно устанавливает соединение.
+//
+// Имя узла передаётся в правила одновременно с адресом, поэтому
+// доменные правила сохраняют приоритет: первое совпадение определяет
+// исход, и более раннее разрешающее доменное правило намеренно имеет
+// приоритет над последующим запретом по адресу.
+func (rs *ruleSet) matchSocksAddress(info requestInfo, addr netip.Addr) decision {
+	info.Dst = addr.Unmap()
+	return rs.matchSocks(info)
 }
 
 // acquire резервирует место для сессии по правилу.

@@ -89,6 +89,10 @@ func ParseAddress(spec string) (Address, error) {
 		if err != nil {
 			return Address{}, fmt.Errorf("invalid network %q: %w", text, err)
 		}
+		prefix, err = canonicalPrefix(prefix)
+		if err != nil {
+			return Address{}, fmt.Errorf("invalid network %q: %w", text, err)
+		}
 		prefix = prefix.Masked()
 		// Префикс, покрывающий всё, равнозначен сокращению «0/0» и
 		// соответствует обоим семействам адресов.
@@ -101,7 +105,7 @@ func ParseAddress(spec string) (Address, error) {
 	// Отдельный IP-адрес. Адрес может быть записан в квадратных
 	// скобках, как в паре «узел и порт».
 	if addr, err := netip.ParseAddr(strings.Trim(text, "[]")); err == nil {
-		return Address{Kind: KindIP, Addr: addr, Text: text}, nil
+		return Address{Kind: KindIP, Addr: addr.Unmap(), Text: text}, nil
 	}
 
 	// Список кодов стран: «RU» или «RU,KZ».
@@ -189,11 +193,37 @@ func looksLikeIP(text string) bool {
 	return strings.ContainsAny(text, ".:")
 }
 
+// canonicalPrefix приводит сеть к каноническому виду.
+//
+// Сеть IPv4-mapped адресов IPv6 приводится к сети IPv4, если она покрывает
+// только адреса IPv4: сетевой стек устанавливает соединение с IPv4-адресом,
+// поэтому и правило должно проверять тот же адрес.
+//
+// Сеть, покрывающая одновременно адреса IPv4 и настоящие адреса IPv6,
+// неоднозначна и отклоняется: молча трактовать её как одну из двух сетей
+// означало бы изменить смысл правила.
+func canonicalPrefix(prefix netip.Prefix) (netip.Prefix, error) {
+	addr := prefix.Addr()
+	if !addr.Is4In6() {
+		return prefix, nil
+	}
+	// Префиксы короче 96 бит покрывают и настоящие адреса IPv6.
+	if prefix.Bits() < 96 {
+		return netip.Prefix{}, fmt.Errorf("the network covers both IPv4 and IPv6 addresses")
+	}
+	// Адрес IPv4 занимает последние 32 бита, поэтому длина префикса
+	// уменьшается на 96 бит.
+	return netip.PrefixFrom(addr.Unmap(), prefix.Bits()-96), nil
+}
+
 // Match сообщает, соответствует ли адрес заданному назначению.
 //
 // Назначение — это IP-адрес либо имя узла, если запрос содержал доменное
 // имя.
 func (a Address) Match(addr netip.Addr, host string) bool {
+	// Адрес приводится к каноническому виду: IPv4-mapped адрес IPv6 и
+	// обычный IPv4-адрес обозначают одно и то же назначение.
+	addr = addr.Unmap()
 	switch a.Kind {
 	case KindAny:
 		return true

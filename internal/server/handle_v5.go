@@ -31,6 +31,11 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 	}
 
 	var user string
+	// password хранится только на время согласования: после выбора
+	// правила пароль подтверждается его файлом и больше не нужен.
+	// Открытый пароль не попадает ни в журнал, ни в долгоживущую сессию.
+	var password string
+	authenticated := false
 	switch method {
 	case "none":
 		if err := socks.WriteMethodSelection(conn, socks.AuthNone); err != nil {
@@ -40,13 +45,16 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		if err := socks.WriteMethodSelection(conn, socks.AuthUsername); err != nil {
 			return
 		}
-		name, password, err := socks.ReadUsernamePassword(reader)
+		name, secret, err := socks.ReadUsernamePassword(reader)
 		if err != nil {
 			s.logger.Debug("failed to read the credentials", "client", remote.String(), "error", err.Error())
 			return
 		}
 		user = normalizeUser(name)
-		if err := s.authenticate(user, password, nil); err != nil {
+		password = secret
+		// Первичная проверка идёт по объединённому набору файлов: на этом
+		// этапе ещё неизвестно, какое правило применится к запросу.
+		if err := s.authenticatePrimary(user, password); err != nil {
 			// Статус должен дойти до клиента до закрытия соединения.
 			_ = socks.WriteUsernamePasswordStatus(conn, false)
 			_ = socks.Flush(conn)
@@ -54,6 +62,7 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			s.logger.Info("authentication failed", "client", remote.String(), "user", user, "error", err.Error())
 			return
 		}
+		authenticated = true
 		if err := socks.WriteUsernamePasswordStatus(conn, true); err != nil {
 			return
 		}
@@ -67,37 +76,132 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		return
 	}
 
-	// Правила решают, разрешён ли запрос.
-	decision := s.evaluateRequest(req, remote, remotePort, method, user)
-	if !decision.Allowed {
+	// Правила решают, разрешён ли запрос. Назначение готовится один раз:
+	// имя узла разрешается один раз, а правила оцениваются для каждого
+	// полученного адреса.
+	plan, err := s.prepareTarget(req.Target, cfg)
+	if err != nil {
 		s.counters.RuleBlock()
-		s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
-		_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+		s.logger.Info("failed to resolve the target", "client", remote.String(), "target", req.Target.String(), "error", err.Error())
+		_ = socks.WriteReply(conn, socks.RepHostUnreachable, netip.AddrPort{})
 		return
 	}
-
-	// Пределы правила socks: число одновременных сессий и частоту их
-	// установления. Правило резервирует место на время сессии.
-	rules := s.rules.Load()
-	if !rules.acquire(decision.Rule) {
-		s.counters.RuleBlock()
-		s.logger.Warn("request rejected by session limit", "client", remote.String(),
-			"rule", ruleDescription(decision.Rule))
-		_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
-		return
-	}
-	defer rules.release(decision.Rule)
 
 	switch req.Command {
 	case socks.CmdConnect:
-		s.handleConnect(conn, req, remote, decision.Rule, cfg)
+		// Правила и резервы оцениваются для каждого адреса отдельно,
+		// поэтому проверка и установление соединения неразделимы.
+		s.handleConnect(conn, reader, req, plan, remote, remotePort, method, user, password, authenticated, cfg)
 	case socks.CmdBind:
-		s.handleBind(conn, req, remote, decision.Rule, cfg)
+		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user)
+		if !ok {
+			s.counters.RuleBlock()
+			s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
+			_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+			return
+		}
+		// Пределы правила socks действуют и для команды BIND: место
+		// резервируется на одном снимке правил, на котором выбрано правило.
+		rules := s.rules.Load()
+		if !rules.acquire(decision.Rule) {
+			s.counters.RuleBlock()
+			s.logger.Warn("request rejected by session limit", "client", remote.String(),
+				"rule", ruleDescription(decision.Rule))
+			_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+			return
+		}
+		defer rules.release(decision.Rule)
+		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote) {
+			return
+		}
+		s.handleBind(conn, reader, req, plan, remote, decision.Rule, cfg)
 	case socks.CmdUDPAssociate:
+		decision, ok := s.selectDecision(req, plan, remote, remotePort, method, user)
+		if !ok {
+			s.counters.RuleBlock()
+			s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(decision.Rule))
+			_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+			return
+		}
+		// Пределы правила socks действуют и для команды UDP ASSOCIATE.
+		rules := s.rules.Load()
+		if !rules.acquire(decision.Rule) {
+			s.counters.RuleBlock()
+			s.logger.Warn("request rejected by session limit", "client", remote.String(),
+				"rule", ruleDescription(decision.Rule))
+			_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+			return
+		}
+		defer rules.release(decision.Rule)
+		if !s.confirmRule(conn, decision.Rule, user, password, authenticated, remote) {
+			return
+		}
 		s.handleUDPAssociate(conn, req, remote, remotePort, method, user, decision.Rule, cfg)
 	default:
 		_ = socks.WriteReply(conn, socks.RepCommandNotSupported, netip.AddrPort{})
 	}
+}
+
+// confirmRule подтверждает учётные данные действующим файлом правила.
+//
+// Правило с собственными файлами не принимает пароль, подтверждённый только
+// общими файлами: иначе ограничение правила обходилось бы паролем из
+// другого источника. Отказ отправляется клиенту до выполнения команды.
+func (s *Server) confirmRule(conn net.Conn, rule *config.Rule, user, password string, authenticated bool, remote netip.Addr) bool {
+	if !authenticated {
+		return true
+	}
+	if err := s.authenticateRule(rule, user, password); err != nil {
+		s.counters.AuthFailure()
+		s.logger.Info("authentication failed", "client", remote.String(), "user", user,
+			"rule", ruleDescription(rule), "error", err.Error())
+		_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+		return false
+	}
+	return true
+}
+
+// selectDecision выбирает правило для запроса.
+//
+// Для каждого адреса назначения правила оцениваются отдельно: имя узла и
+// адрес доступны правилам одновременно, поэтому запрет по сети действует и
+// на запрос с именем узла.
+//
+// Возвращается решение по первому разрешённому адресу. Если ни один адрес
+// не разрешён, возвращается решение по последнему совпавшему правилу —
+// оно объясняет причину отказа.
+func (s *Server) selectDecision(req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user string) (decision, bool) {
+	info := s.requestInfo(req, plan, remote, remotePort, method, user)
+	rules := s.rules.Load()
+
+	var last decision
+	for _, addr := range plan.addrs {
+		last = rules.matchSocksAddress(info, addr)
+		if last.Allowed {
+			return last, true
+		}
+	}
+	return last, false
+}
+
+// requestInfo собирает сведения о запросе для оценки правил.
+func (s *Server) requestInfo(req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user string) requestInfo {
+	info := requestInfo{
+		Src:           remote.Unmap(),
+		SrcPort:       remotePort,
+		Dst:           req.Target.Addr.Unmap(),
+		DstPort:       req.Target.Port,
+		Host:          plan.host,
+		Command:       commandToConfig(req.Command),
+		Protocol:      config.ProtoTCP,
+		ProxyProtocol: config.SocksV5,
+		Method:        method,
+		User:          user,
+	}
+	if req.Command == socks.CmdUDPAssociate {
+		info.Protocol = config.ProtoUDP
+	}
+	return info
 }
 
 // replyRequestError отвечает клиенту кодом, соответствующим причине
@@ -150,7 +254,12 @@ func commandToConfig(cmd socks.Command) config.Command {
 }
 
 // handleConnect обслуживает запрос CONNECT.
-func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
+//
+// Адреса назначения перебираются по одному: для каждого адреса правила
+// оцениваются отдельно, и только разрешённый адрес используется для
+// установления соединения. Поэтому ограничение доступа нельзя обойти ни
+// указанием имени узла, ни перебором адресов ответа DNS.
+func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, remotePort uint16, method, user, password string, authenticated bool, cfg *config.Config) {
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
 	if !s.acquireSession() {
@@ -162,57 +271,119 @@ func (s *Server) handleConnect(conn net.Conn, req *socks.Request, remote netip.A
 	}
 	defer s.releaseSession()
 
-	addresses, err := s.resolveTarget(req.Target)
-	if err != nil {
-		_ = socks.WriteReply(conn, socks.RepHostUnreachable, netip.AddrPort{})
-		s.logger.Debug("failed to resolve the target", "target", req.Target.String(), "error", err.Error())
+	info := s.requestInfo(req, plan, remote, remotePort, method, user)
+	// Снимок правил используется и для оценки, и для резервирования места:
+	// после перечитывания конфигурации счётчики относятся к прежним
+	// правилам, и освобождать место нужно в них же.
+	rules := s.rules.Load()
+	deadline := connectDeadline(cfg)
+
+	var lastErr error
+	var blocked *config.Rule
+	for _, addr := range plan.addrs {
+		decision := rules.matchSocksAddress(info, addr)
+		if !decision.Allowed {
+			blocked = decision.Rule
+			continue
+		}
+		// Учётные данные подтверждаются действующим файлом правила: до
+		// установления соединения пароль не должен приниматься, если он
+		// принадлежит другому набору файлов. Пустой пароль допустим по
+		// RFC 1929, поэтому решение принимает флаг аутентификации, а не
+		// сам пароль.
+		if authenticated {
+			if err := s.authenticateRule(decision.Rule, user, password); err != nil {
+				s.counters.AuthFailure()
+				s.logger.Info("authentication failed", "client", remote.String(), "user", user,
+					"rule", ruleDescription(decision.Rule), "error", err.Error())
+				_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
+				return
+			}
+		}
+		// Пределы правила socks: число одновременных сессий и частоту их
+		// установления. Правило резервирует место на время сессии.
+		if !rules.acquire(decision.Rule) {
+			s.counters.RuleBlock()
+			s.logger.Warn("request rejected by session limit", "client", remote.String(),
+				"rule", ruleDescription(decision.Rule))
+			blocked = decision.Rule
+			continue
+		}
+
+		// Таймаут установки соединения: правило переопределяет общий.
+		addresses := []netip.AddrPort{netip.AddrPortFrom(addr, plan.port)}
+		target, err := s.dialTarget(addresses, candidateTimeout(decision.Rule, cfg, deadline))
+		if err != nil {
+			// Неудачная попытка не должна удерживать место в правиле.
+			rules.release(decision.Rule)
+			lastErr = err
+			s.logger.Debug("failed to connect to the target", "target", req.Target.String(),
+				"address", addr.String(), "error", err.Error())
+			continue
+		}
+		defer s.closeTracked(target)
+		defer rules.release(decision.Rule)
+
+		bound := localAddrPort(target)
+		if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
+			return
+		}
+
+		// Данные, прочитанные вместе с запросом, передаются назначению
+		// до остального трафика: иначе они были бы потеряны, потому что
+		// дальнейшее чтение идёт уже из сокета.
+		payload := takePendingPayload(reader)
+		if !payload.empty() {
+			if _, err := payload.forward(target, s.counters); err != nil {
+				s.logger.Debug("failed to send the pending payload", "client", remote.String(), "error", err.Error())
+				return
+			}
+		}
+
+		s.counters.Session()
+		s.counters.SessionStart()
+		defer s.counters.SessionEnd()
+
+		// Согласование завершено; с этого момента действует таймаут простоя.
+		_ = conn.SetDeadline(time.Time{})
+
+		s.logger.Info("session established", "client", remote.String(), "target", req.Target.String(), "command", "connect")
+
+		// Таймаут простоя: правило переопределяет общий.
+		applyTCPFinWait(target, cfg)
+
+		result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), ioTimeout(decision.Rule, cfg, false), s.counters)
+		s.logger.Debug("session ended", "client", remote.String(),
+			"to_client", fmt.Sprint(result.BytesToClient), "to_target", fmt.Sprint(result.BytesToTarget),
+			"err_client", fmt.Sprint(result.ErrClient), "err_target", fmt.Sprint(result.ErrTarget))
 		return
 	}
 
-	// Таймаут установки соединения: правило переопределяет общий.
-	target, err := s.dialTarget(addresses, connectTimeout(rule, cfg))
-	if err != nil {
-		s.logger.Debug("failed to connect to the target", "target", req.Target.String(), "error", err.Error())
-		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
+	// Ни один адрес не подошёл: отказ.
+	if lastErr != nil {
+		s.logger.Debug("failed to connect to the target", "target", req.Target.String(), "error", lastErr.Error())
+		_ = socks.WriteReply(conn, replyForDialError(lastErr), netip.AddrPort{})
 		return
 	}
-	defer s.closeTracked(target)
-
-	bound := localAddrPort(target)
-	if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
-		return
-	}
-
-	s.counters.Session()
-	s.counters.SessionStart()
-	defer s.counters.SessionEnd()
-
-	// Согласование завершено; с этого момента действует таймаут простоя.
-	_ = conn.SetDeadline(time.Time{})
-
-	s.logger.Info("session established", "client", remote.String(), "target", req.Target.String(), "command", "connect")
-
-	// Таймаут простоя: правило переопределяет общий.
-	applyTCPFinWait(target, cfg)
-
-	result := relay.Relay(relay.Wrap(conn), relay.Wrap(target), ioTimeout(rule, cfg, false), s.counters)
-	s.logger.Debug("session ended", "client", remote.String(),
-		"to_client", fmt.Sprint(result.BytesToClient), "to_target", fmt.Sprint(result.BytesToTarget),
-		"err_client", fmt.Sprint(result.ErrClient), "err_target", fmt.Sprint(result.ErrTarget))
+	s.counters.RuleBlock()
+	s.logger.Info("request blocked", "client", remote.String(), "target", req.Target.String(), "rule", ruleDescription(blocked))
+	_ = socks.WriteReply(conn, socks.RepNotAllowed, netip.AddrPort{})
 }
 
 // handleBind обслуживает запрос BIND.
-func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
+func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Request, plan targetPlan, remote netip.Addr, rule *config.Rule, cfg *config.Config) {
 	// Адрес и порт из запроса задают сторону, которая подключится к
 	// серверу. Сам сервер слушает на своём локальном адресе.
-	expected := netip.AddrPortFrom(req.Target.Addr, req.Target.Port)
+	//
+	// Ожидаемые адреса берутся из подготовленного назначения: имя узла
+	// разрешено один раз, поэтому участник BIND проверяется по тем же
+	// адресам, что проверялись правилами.
+	expected := bindExpectation(plan)
 
-	addresses, err := s.resolveTarget(req.Target)
-	if err != nil {
-		_ = socks.WriteReply(conn, socks.RepHostUnreachable, netip.AddrPort{})
-		return
+	address := plan.host
+	if address == "" {
+		address = req.Target.Addr.String()
 	}
-	address := addresses[0].String()
 
 	listener, err := s.listenBind(conn)
 	if err != nil {
@@ -258,6 +429,17 @@ func (s *Server) handleBind(conn net.Conn, req *socks.Request, remote netip.Addr
 		return
 	}
 
+	// Данные, прочитанные вместе с запросом, сохраняются и передаются
+	// принятому участнику: посторонний, отклонённый проверкой источника,
+	// их не получает.
+	payload := takePendingPayload(reader)
+	if !payload.empty() {
+		if _, err := payload.forward(peer, s.counters); err != nil {
+			s.logger.Debug("failed to send the pending payload", "client", remote.String(), "error", err.Error())
+			return
+		}
+	}
+
 	_ = conn.SetDeadline(time.Time{})
 	s.logger.Info("session established", "client", remote.String(), "target", address, "command", "bind")
 
@@ -297,80 +479,27 @@ func (s *Server) handleUDPAssociate(conn net.Conn, req *socks.Request, remote ne
 		return
 	}
 
-	// Предел числа одновременных сессий: при его достижении запрос
-	// отклоняется.
-	if !s.acquireSession() {
-		s.counters.SessionError()
-		s.logger.Warn("session limit reached", "client", remote.String(),
-			"limit", cfg.MaxSessions)
-		_ = socks.WriteReply(conn, socks.RepFailure, netip.AddrPort{})
-		return
-	}
-	defer s.releaseSession()
-
+	// Место в общем счётчике сессий уже зарезервировано выше: ассоциация
+	// занимает его до своего завершения. Повторное резервирование сдвигало
+	// счётчик и обходило предел числа сессий.
 	s.counters.Session()
 	s.counters.SessionStart()
 	defer s.counters.SessionEnd()
 
 	s.logger.Info("session established", "client", remote.String(), "command", "udp associate")
 
+	// Согласование завершено: общий дедлайн сбрасывается, иначе он может
+	// оборвать ассоциацию раньше времени.
+	_ = conn.SetDeadline(time.Time{})
+
 	// Ассоциация завершается, когда клиент закрывает соединение или
-	// истекает таймаут сессии. Правило переопределяет общий таймаут.
-	idle := ioTimeout(rule, cfg, true)
-	if idle > 0 {
-		_ = conn.SetReadDeadline(time.Now().Add(idle))
-	}
+	// истекает таймаут простоя. Таймаут простоя отсчитывается по
+	// активности UDP-трафика, поэтому чтение из управляющего соединения
+	// выполняется без предельного времени: обмен пакетами не должен
+	// прерываться по истечении таймаута.
 	_, _ = conn.Read(make([]byte, 1))
 
 	s.logger.Debug("session ended", "client", remote.String(), "command", "udp associate")
-}
-
-// resolveTarget возвращает адреса назначения запроса.
-//
-// Запрос с именем узла разрешается системным преобразователем имён. Адреса
-// упорядочены: сначала адреса IPv4, затем IPv6. Перебор позволяет установить
-// соединение, даже если первый адрес недоступен: частое дело, когда имя
-// разрешается и в IPv4, и в IPv6, а связности IPv6 нет.
-//
-// Запрос с адресом даёт единственный адрес.
-func (s *Server) resolveTarget(target socks.Target) ([]netip.AddrPort, error) {
-	if target.Domain != "" {
-		host := socks.NormalizeDomain(target.Domain)
-		ips, err := net.LookupIP(host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, errors.New("no addresses for " + host)
-		}
-		return orderAddresses(ips, target.Port), nil
-	}
-	if !target.Addr.IsValid() {
-		return nil, errors.New("no destination")
-	}
-	return []netip.AddrPort{netip.AddrPortFrom(target.Addr, target.Port)}, nil
-}
-
-// orderAddresses упорядочивает адреса: сначала IPv4, затем IPv6.
-//
-// Порядок внутри семейства сохраняется таким, каким его вернул
-// преобразователь имён.
-func orderAddresses(ips []net.IP, port uint16) []netip.AddrPort {
-	out := make([]netip.AddrPort, 0, len(ips))
-	var v6 []netip.AddrPort
-	for _, ip := range ips {
-		addr, ok := netip.AddrFromSlice(ip)
-		if !ok {
-			continue
-		}
-		addr = addr.Unmap()
-		if addr.Is4() {
-			out = append(out, netip.AddrPortFrom(addr, port))
-			continue
-		}
-		v6 = append(v6, netip.AddrPortFrom(addr, port))
-	}
-	return append(out, v6...)
 }
 
 // replyForDialError сопоставляет ошибку установления соединения с ответом

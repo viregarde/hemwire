@@ -11,12 +11,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"hemwire/internal/auth/htpasswd"
 	"hemwire/internal/config"
 	"hemwire/internal/logging"
 	"hemwire/internal/socks"
@@ -33,7 +31,7 @@ type Server struct {
 	// rules хранит правила конфигурации.
 	rules atomic.Pointer[ruleSet]
 	// passwords хранит учётные данные конфигурации.
-	passwords atomic.Pointer[htpasswd.File]
+	passwords atomic.Pointer[credentialSet]
 
 	// logger — журнал работы сервера.
 	logger *logging.Logger
@@ -66,6 +64,10 @@ type Server struct {
 	// udp отслеживает активные UDP-ассоциации.
 	udp *udpManager
 
+	// resolver преобразует имена узлов в адреса. Поле позволяет подменять
+	// преобразователь в тестах, не меняя глобальное состояние.
+	resolver Resolver
+
 	// closed сообщает, был ли сервер закрыт.
 	closed atomic.Bool
 }
@@ -80,6 +82,9 @@ type Options struct {
 	// Workers — число прослушивающих сокетов на каждый адрес. Если
 	// значение равно нулю, используется число процессоров.
 	Workers int
+	// Resolver — преобразователь имён. Если значение равно nil,
+	// используется системный преобразователь.
+	Resolver Resolver
 }
 
 // New создаёт сервер с указанными параметрами.
@@ -98,6 +103,7 @@ func New(opts Options) (*Server, error) {
 		logger:   logger,
 		counters: stats.New(),
 		conns:    make(map[net.Conn]struct{}),
+		resolver: opts.Resolver,
 	}
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
 
@@ -123,34 +129,18 @@ func New(opts Options) (*Server, error) {
 func (s *Server) applyConfig(cfg *config.Config) error {
 	rules := newRuleSet(cfg)
 
-	passwords, err := s.loadPasswords(cfg)
+	credentials, err := s.loadCredentials(cfg)
 	if err != nil {
 		return err
 	}
 
 	s.cfg.Store(cfg)
 	s.rules.Store(rules)
-	s.passwords.Store(passwords)
+	s.passwords.Store(credentials)
 	// Предел сессий применяется сразу: перечитывание конфигурации не
 	// должно оставлять сервер со старым ограничением.
 	s.maxSessions.Store(int64(cfg.MaxSessions))
 	return nil
-}
-
-// loadPasswords загружает учётные данные конфигурации.
-func (s *Server) loadPasswords(cfg *config.Config) (*htpasswd.File, error) {
-	files := cfg.PasswordFiles
-	if len(files) == 0 {
-		return htpasswd.New(), nil
-	}
-	loaded, err := htpasswd.LoadFiles(files)
-	if err != nil {
-		return nil, err
-	}
-	for _, warning := range loaded.Warnings() {
-		s.logger.Warn("htpasswd warning", "file", strings.Join(loaded.Sources(), ","), "warning", warning)
-	}
-	return loaded, nil
 }
 
 // Reload заменяет конфигурацию сервера.

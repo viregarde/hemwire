@@ -97,7 +97,9 @@ func readNullTerminated(r *bufio.Reader) (string, error) {
 // WriteReply4 отправляет ответ протокола SOCKS4.
 //
 // Ответ содержит адрес локального конца соединения, как того требует
-// протокол.
+// протокол. Формат ответа допускает только адрес IPv4, поэтому ответ с
+// настоящим IPv6-адресом отправляется как отказ: сообщить клиенту IPv6
+// невозможно, а аварийно завершать сервер недопустимо.
 func WriteReply4(w io.Writer, reply Reply, bound netip.AddrPort) error {
 	// Спецификация SOCKS4 определяет коды: 90 — запрос разрешён, 91 —
 	// запрос отклонён или не выполнен, 92 — сервер не смог обратиться к
@@ -111,6 +113,14 @@ func WriteReply4(w io.Writer, reply Reply, bound netip.AddrPort) error {
 		status = 90
 	}
 
+	// Адрес локального конца соединения. Если это не IPv4, отправляется
+	// отказ: иначе клиент получил бы неверные сведения о соединении.
+	addr := bound.Addr().Unmap()
+	if !addr.IsValid() || !addr.Is4() {
+		status = 91
+		addr = netip.IPv4Unspecified()
+	}
+
 	buf := make([]byte, 0, 8)
 	buf = append(buf, 0x00, status)
 
@@ -118,11 +128,7 @@ func WriteReply4(w io.Writer, reply Reply, bound netip.AddrPort) error {
 	binary.BigEndian.PutUint16(port, bound.Port())
 	buf = append(buf, port...)
 
-	addr := bound.Addr()
-	if !addr.IsValid() {
-		addr = netip.IPv4Unspecified()
-	}
-	v4 := addr.Unmap().As4()
+	v4 := addr.As4()
 	buf = append(buf, v4[:]...)
 
 	_, err := w.Write(buf)

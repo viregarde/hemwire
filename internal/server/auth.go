@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"hemwire/internal/auth/htpasswd"
 	"hemwire/internal/config"
 	"hemwire/internal/socks"
 )
@@ -41,25 +40,28 @@ func authMethodName(m socks.AuthMethod) string {
 	return m.String()
 }
 
-// authenticate проверяет учётные данные пользователя.
+// authenticatePrimary проверяет учётные данные по объединённому набору
+// файлов.
 //
-// Учётные данные ищутся в файлах htpasswd правила, а если правило не
-// указывает файлы — в общих файлах.
-func (s *Server) authenticate(user, password string, rule *config.Rule) error {
-	// Учётные данные общих файлов используются, если правило не указывает
-	// собственных файлов.
-	loaded := s.passwords.Load()
-	if rule != nil && len(rule.PasswordFiles) > 0 {
-		files, err := htpasswd.LoadFiles(rule.PasswordFiles)
-		if err != nil {
-			return fmt.Errorf("credential file: %w", err)
-		}
-		loaded = files
+// Функция вызывается на первом этапе согласования, когда правило ещё не
+// выбрано.
+func (s *Server) authenticatePrimary(user, password string) error {
+	credentials := s.passwords.Load()
+	return credentials.verifyPrimary(user, password)
+}
+
+// authenticateRule проверяет учётные данные по файлу правила.
+//
+// Функция вызывается после выбора правила: она подтверждает, что пароль
+// действителен для этого правила, а не только для объединённого набора.
+func (s *Server) authenticateRule(rule *config.Rule, user, password string) error {
+	credentials := s.passwords.Load()
+	if !credentials.hasRuleOverride(rule) {
+		// Правило не задаёт собственных файлов: действуют общие файлы,
+		// и первичная проверка уже подтвердила пароль.
+		return nil
 	}
-	if loaded == nil || loaded.Users() == 0 {
-		return errors.New("no credential file configured")
-	}
-	return loaded.Verify(user, password)
+	return credentials.verifyRule(rule, user, password)
 }
 
 // userAllowed сообщает, разрешает ли правило заданного пользователя.

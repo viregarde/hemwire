@@ -154,7 +154,10 @@ func readAddress(r *bufio.Reader, atyp AddressType) (Target, error) {
 			return target, err
 		}
 		addr, _ := netip.AddrFromSlice(buf)
-		target.Addr = addr
+		// IPv4-mapped адрес обозначает то же назначение, что и IPv4-адрес:
+		// приведение к каноническому виду нужно и для проверок доступа,
+		// и для установления соединения.
+		target.Addr = addr.Unmap()
 	case AtypDomain:
 		lenBuf := make([]byte, 1)
 		if _, err := io.ReadFull(r, lenBuf); err != nil {
@@ -189,16 +192,19 @@ func WriteReply(w io.Writer, reply Reply, bound netip.AddrPort) error {
 	buf := make([]byte, 0, 22)
 	buf = append(buf, Version5, byte(reply), 0x00)
 
+	// Адрес приводится к каноническому виду: IPv4-mapped адрес IPv6
+	// сообщается клиенту как обычный IPv4-адрес.
+	addr := bound.Addr().Unmap()
 	switch {
-	case !bound.Addr().IsValid():
+	case !addr.IsValid():
 		buf = append(buf, byte(AtypIPv4), 0, 0, 0, 0)
-	case bound.Addr().Is4():
+	case addr.Is4():
 		buf = append(buf, byte(AtypIPv4))
-		v4 := bound.Addr().As4()
+		v4 := addr.As4()
 		buf = append(buf, v4[:]...)
 	default:
 		buf = append(buf, byte(AtypIPv6))
-		v6 := bound.Addr().As16()
+		v6 := addr.As16()
 		buf = append(buf, v6[:]...)
 	}
 	port := make([]byte, 2)

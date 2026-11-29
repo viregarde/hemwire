@@ -79,7 +79,10 @@ func ParseUDPRequest(buf []byte) (*UDPRequest, error) {
 			return nil, malformedf("UDP request is too short for an IPv6 address")
 		}
 		addr, _ := netip.AddrFromSlice(buf[4:20])
-		req.Dst = netip.AddrPortFrom(addr, binary.BigEndian.Uint16(buf[20:22]))
+		// IPv4-mapped адрес обозначает то же назначение, что и IPv4-адрес.
+		// Канонический вид нужен и для проверок доступа, и для ключа
+		// сокета назначения.
+		req.Dst = netip.AddrPortFrom(addr.Unmap(), binary.BigEndian.Uint16(buf[20:22]))
 		req.Data = buf[22:]
 	case AtypDomain:
 		nameLen := int(buf[4])
@@ -104,7 +107,9 @@ func ParseUDPRequest(buf []byte) (*UDPRequest, error) {
 //
 // Возвращаемый срез выделяется заново.
 func BuildUDPRequest(dst netip.AddrPort, payload []byte) []byte {
-	addr := dst.Addr()
+	// Адрес приводится к каноническому виду: IPv4-mapped адрес IPv6
+	// сообщается клиенту как обычный IPv4-адрес.
+	addr := dst.Addr().Unmap()
 	switch {
 	case addr.Is4():
 		header := make([]byte, 10)

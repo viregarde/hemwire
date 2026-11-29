@@ -61,7 +61,11 @@ func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16,
 		method:     method,
 		user:       user,
 		rule:       rule,
+		conn:       conn,
 		sockets:    make(map[netip.AddrPort]*udpSocket),
+		// Ассоциация считается активной с момента создания: время
+		// простоя отсчитывается от последнего обмена.
+		lastActivity: time.Now(),
 	}
 
 	m.mu.Lock()
@@ -137,13 +141,40 @@ type udpAssociation struct {
 	// rule — правило, по которому создана ассоциация. Оно задаёт таймаут
 	// простоя ассоциации.
 	rule *config.Rule
+	// conn — управляющее TCP-соединение клиента.
+	//
+	// Соединение закрывается при завершении ассоциации, чтобы клиент
+	// узнал об окончании сессии: чтение из сокета возвращает ошибку.
+	conn net.Conn
 
 	mu sync.Mutex
 	// sockets хранит сокеты назначений.
 	sockets map[netip.AddrPort]*udpSocket
+	// lastActivity — время последней допустимой активности ассоциации.
+	//
+	// Простой определяется по UDP-трафику, а не по дедлайну чтения
+	// управляющего соединения: обмен пакетами не должен прерываться.
+	lastActivity time.Time
 
 	closed bool
 	done   chan struct{}
+}
+
+// touch обновляет время последней активности ассоциации.
+//
+// Функция вызывается только для разрешённого трафика: посторонние,
+// повреждённые и запрещённые пакеты не должны продлевать сессию.
+func (a *udpAssociation) touch() {
+	a.mu.Lock()
+	a.lastActivity = time.Now()
+	a.mu.Unlock()
+}
+
+// activitySince возвращает время последней допустимой активности.
+func (a *udpAssociation) activitySince() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastActivity
 }
 
 // clientEndpoint возвращает адрес, в который клиент должен отправлять
@@ -174,9 +205,13 @@ func (a *udpAssociation) acceptSource(from netip.AddrPort) bool {
 	srcAddr := a.srcAddr
 	a.mu.Unlock()
 
+	// Адреса приводятся к каноническому виду: IPv4-mapped адрес IPv6 и
+	// обычный IPv4-адрес обозначают один и тот же источник.
+	from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+
 	if expected.Addr().IsValid() && !expected.Addr().IsUnspecified() {
 		// Порт сверяется, только если клиент его указал.
-		if expected.Addr() != from.Addr() {
+		if expected.Addr().Unmap() != from.Addr() {
 			a.rejectSource(from, expected)
 			return false
 		}
@@ -277,6 +312,8 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 
 		a.manager.server.counters.UDPPacket()
 		a.manager.server.logger.Debug("udp packet", "from", from.String(), "to", request.Dst.String(), "bytes", len(payload))
+		// Пакет разрешён и передан назначению: сессия остаётся активной.
+		a.touch()
 		// Заголовок запроса не пересылается: назначение ожидает чистую
 		// полезную нагрузку.
 		if _, err := socket.conn.Write(payload); err != nil {
@@ -293,11 +330,13 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 // ассоциации. Проверка выполняется для каждого пакета, чтобы новые правила
 // применялись к уже открытым ассоциациям.
 func (a *udpAssociation) socketFor(request *socks.UDPRequest, cfg *config.Config) (*udpSocket, error) {
-	dst := request.Dst
+	// Назначение приводится к каноническому виду: ключ сокета должен быть
+	// одинаковым для всех записей одного и того же адреса.
+	dst := netip.AddrPortFrom(request.Dst.Addr().Unmap(), request.Dst.Port())
 	if request.DstDomain != "" {
 		// Назначением UDP-запроса должен быть адрес; имя узла
 		// разрешается один раз, и сокет привязывается к результату.
-		resolved, err := resolveUDPAddr(request.DstDomain, request.Dst.Port())
+		resolved, err := a.manager.server.resolveUDPAddr(request.DstDomain, request.Dst.Port())
 		if err != nil {
 			return nil, err
 		}
@@ -355,9 +394,9 @@ func (a *udpAssociation) socketFor(request *socks.UDPRequest, cfg *config.Config
 func (a *udpAssociation) allowed(dst netip.AddrPort, domain string) bool {
 	clientAddr := a.clientAddress()
 	info := requestInfo{
-		Src:           clientAddr.Addr(),
+		Src:           clientAddr.Addr().Unmap(),
 		SrcPort:       clientAddr.Port(),
-		Dst:           dst.Addr(),
+		Dst:           dst.Addr().Unmap(),
 		DstPort:       dst.Port(),
 		Host:          domain,
 		Command:       config.CmdUDPReply,
@@ -390,6 +429,7 @@ func (a *udpAssociation) readFromTarget(socket *udpSocket) {
 		// его читает горутина, удаляющая неиспользуемые сокеты.
 		a.mu.Lock()
 		socket.last = time.Now()
+		a.lastActivity = socket.last
 		a.mu.Unlock()
 
 		// Ответ содержит адрес назначения и отправляется клиенту.
@@ -415,16 +455,26 @@ func (a *udpAssociation) removeSocket(dst netip.AddrPort) {
 	}
 }
 
-// expire закрывает сокеты, которые долго не использовались.
+// expire закрывает сокеты назначений и саму ассоциацию по простою.
 //
 // Таймаут простоя задаёт правило ассоциации, а при его отсутствии — общий
 // параметр timeouts.io_udp.
+//
+// Простой определяется по активности UDP-трафика: разрешённые пакеты
+// клиента и ответы назначения продлевают сессию. Управляющее TCP-соединение
+// используется только как признак завершения сессии клиентом.
 func (a *udpAssociation) expire(cfg *config.Config) {
 	idle := ioTimeout(a.rule, cfg, true)
 	if idle <= 0 {
+		// Таймаут простоя отключён: сокеты назначений остаются до
+		// завершения ассоциации.
 		idle = 24 * time.Hour
 	}
-	ticker := time.NewTicker(idle / 2)
+	interval := idle / 2
+	if interval < time.Second {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -447,6 +497,14 @@ func (a *udpAssociation) expire(cfg *config.Config) {
 			a.mu.Unlock()
 			for _, socket := range expired {
 				socket.conn.Close()
+			}
+
+			// Ассоциация без активности завершается: клиент узнаёт об
+			// этом по закрытию управляющего соединения.
+			if a.activitySince().Before(cutoff) {
+				a.manager.server.logger.Debug("udp association expired", "idle", idle.String())
+				a.close()
+				return
 			}
 		}
 	}
@@ -472,6 +530,12 @@ func (a *udpAssociation) close() {
 		socket.conn.Close()
 	}
 	a.clientConn.Close()
+	// Управляющее соединение закрывается вместе с ассоциацией: клиент
+	// узнаёт об окончании сессии, а ожидание чтения в обработчике
+	// прерывается.
+	if a.conn != nil {
+		a.conn.Close()
+	}
 	a.manager.remove(a)
 }
 
@@ -480,23 +544,15 @@ func (a *udpAssociation) close() {
 // Адреса IPv4 предпочтительнее: связность IPv6 встречается реже, а сокет
 // UDP не устанавливает соединение, поэтому недоступность адреса заранее не
 // определить и перебор невозможен.
-func resolveUDPAddr(host string, port uint16) (netip.AddrPort, error) {
-	ips, err := net.LookupIP(host)
+func (s *Server) resolveUDPAddr(host string, port uint16) (netip.AddrPort, error) {
+	addrs, err := s.resolveHost(s.ctx, host)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	if len(ips) == 0 {
-		return netip.AddrPort{}, errors.New("no addresses for " + host)
-	}
-	for _, ip := range ips {
-		addr, ok := netip.AddrFromSlice(ip)
-		if !ok {
-			continue
-		}
-		if addr = addr.Unmap(); addr.Is4() {
+	for _, addr := range addrs {
+		if addr.Is4() {
 			return netip.AddrPortFrom(addr, port), nil
 		}
 	}
-	addr, _ := netip.AddrFromSlice(ips[0])
-	return netip.AddrPortFrom(addr.Unmap(), port), nil
+	return netip.AddrPortFrom(addrs[0], port), nil
 }

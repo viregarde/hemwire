@@ -93,6 +93,28 @@ func TestReadRequestIPv6(t *testing.T) {
 	}
 }
 
+// TestReadRequestIPv6Mapped проверяет, что IPv4-mapped адрес IPv6 приводится
+// к каноническому виду IPv4.
+//
+// Сетевой стек устанавливает соединение с IPv4-назначением, поэтому
+// проверки доступа должны видеть тот же адрес, что и соединение.
+func TestReadRequestIPv6Mapped(t *testing.T) {
+	data := []byte{0x05, 0x01, 0x00, 0x04}
+	mapped := netip.MustParseAddr("::ffff:127.0.0.1").As16()
+	data = append(data, mapped[:]...)
+	data = append(data, 0x1f, 0x90)
+	req, err := ReadRequest(bufio.NewReader(bytes.NewReader(data)))
+	if err != nil {
+		t.Fatalf("ReadRequest: %v", err)
+	}
+	if !req.Target.Addr.Is4() {
+		t.Errorf("address = %v, want an IPv4 address", req.Target.Addr)
+	}
+	if req.Target.Addr.String() != "127.0.0.1" {
+		t.Errorf("address = %v, want 127.0.0.1", req.Target.Addr)
+	}
+}
+
 func TestReadRequestUnknownCommand(t *testing.T) {
 	data := []byte{0x05, 0x09, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 	_, err := ReadRequest(bufio.NewReader(bytes.NewReader(data)))
@@ -239,6 +261,58 @@ func TestWriteReply4Codes(t *testing.T) {
 	}
 }
 
+// TestWriteReply4AddressFamilies проверяет, что ответ SOCKS4 не вызывает
+// панику при любом входном адресе.
+//
+// Формат ответа SOCKS4 допускает только адрес IPv4, поэтому настоящий
+// IPv6-адрес нельзя передать клиенту. Такой ответ должен быть отказом,
+// а не аварийным завершением процесса.
+func TestWriteReply4AddressFamilies(t *testing.T) {
+	cases := []struct {
+		name  string
+		bound netip.AddrPort
+	}{
+		{"ipv4", netip.MustParseAddrPort("127.0.0.1:1080")},
+		{"mapped ipv4", netip.MustParseAddrPort("[::ffff:127.0.0.1]:1080")},
+		{"ipv6", netip.MustParseAddrPort("[::1]:1080")},
+		{"invalid", netip.AddrPort{}},
+		{"ipv4 unspecified", netip.MustParseAddrPort("0.0.0.0:1080")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			// Паника в WriteReply4 недопустима: она завершает весь сервер.
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("WriteReply4 panicked: %v", r)
+				}
+			}()
+			if err := WriteReply4(&buf, RepSuccess, tc.bound); err != nil {
+				t.Fatalf("WriteReply4: %v", err)
+			}
+			if got := buf.Len(); got != 8 {
+				t.Fatalf("reply length = %d, want 8", got)
+			}
+			if got := buf.Bytes()[1]; got != 90 && got != 91 {
+				t.Errorf("code = %d, want 90 or 91", got)
+			}
+		})
+	}
+}
+
+// TestWriteReply4IPv6IsRefused проверяет, что ответ с настоящим IPv6-адресом
+// не выдаётся за успешный: клиент не может узнать адрес назначения.
+func TestWriteReply4IPv6IsRefused(t *testing.T) {
+	var buf bytes.Buffer
+	bound := netip.MustParseAddrPort("[2001:db8::1]:1080")
+	if err := WriteReply4(&buf, RepSuccess, bound); err != nil {
+		t.Fatalf("WriteReply4: %v", err)
+	}
+	if got := buf.Bytes()[1]; got != 91 {
+		t.Errorf("code = %d, want 91", got)
+	}
+}
+
 func TestParseUDPRequest(t *testing.T) {
 	data := []byte{0, 0, 0, 1, 93, 184, 216, 34, 0x00, 0x50}
 	data = append(data, []byte("payload")...)
@@ -251,6 +325,28 @@ func TestParseUDPRequest(t *testing.T) {
 	}
 	if string(req.Data) != "payload" {
 		t.Errorf("payload = %q", req.Data)
+	}
+}
+
+// TestParseUDPRequestIPv6Mapped проверяет, что IPv4-mapped адрес IPv6 в
+// запросе UDP приводится к каноническому виду IPv4.
+//
+// Ключи сокетов назначений строятся по адресу, поэтому разные записи
+// одного и того же адреса должны приводить к одному сокету.
+func TestParseUDPRequestIPv6Mapped(t *testing.T) {
+	data := []byte{0, 0, 0, 4}
+	mapped := netip.MustParseAddr("::ffff:127.0.0.1").As16()
+	data = append(data, mapped[:]...)
+	data = append(data, 0x00, 0x50)
+	req, err := ParseUDPRequest(data)
+	if err != nil {
+		t.Fatalf("ParseUDPRequest: %v", err)
+	}
+	if !req.Dst.Addr().Is4() {
+		t.Errorf("address = %v, want an IPv4 address", req.Dst.Addr())
+	}
+	if req.Dst.Addr().String() != "127.0.0.1" {
+		t.Errorf("address = %v, want 127.0.0.1", req.Dst.Addr())
 	}
 }
 

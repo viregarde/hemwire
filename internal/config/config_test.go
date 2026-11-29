@@ -542,6 +542,97 @@ func TestParseZeroSlashZeroIsAny(t *testing.T) {
 	}
 }
 
+// TestParseMappedIPv4Address проверяет, что IPv4-mapped адрес IPv6
+// приводится к каноническому виду IPv4.
+//
+// Сетевой стек устанавливает соединение с IPv4-назначением, поэтому и
+// правила, и протокол должны использовать одинаковое представление адреса.
+func TestParseMappedIPv4Address(t *testing.T) {
+	addr, err := ParseAddress("::ffff:127.0.0.1")
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+	if addr.Kind != KindIP {
+		t.Fatalf("kind = %v, want IP", addr.Kind)
+	}
+	if !addr.Addr.Is4() || addr.Addr.String() != "127.0.0.1" {
+		t.Errorf("address = %v, want 127.0.0.1", addr.Addr)
+	}
+}
+
+// TestParseMappedIPv4Network проверяет разбор сети IPv4-mapped.
+//
+// Сеть «::ffff:127.0.0.0/104» покрывает те же адреса, что и
+// «127.0.0.0/8», поэтому она приводится к каноническому виду IPv4.
+func TestParseMappedIPv4Network(t *testing.T) {
+	addr, err := ParseAddress("::ffff:127.0.0.0/104")
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+	if addr.Kind != KindNetwork {
+		t.Fatalf("kind = %v, want network", addr.Kind)
+	}
+	if !addr.Prefix.Addr().Is4() {
+		t.Errorf("prefix address = %v, want an IPv4 address", addr.Prefix.Addr())
+	}
+	if addr.Prefix.Bits() != 8 {
+		t.Errorf("prefix bits = %d, want 8", addr.Prefix.Bits())
+	}
+	if addr.Prefix.String() != "127.0.0.0/8" {
+		t.Errorf("prefix = %v, want 127.0.0.0/8", addr.Prefix)
+	}
+}
+
+// TestParseAmbiguousMappedNetwork проверяет, что неоднозначная сеть
+// отклоняется с понятной ошибкой.
+//
+// Префикс «::ffff:0:0/95» покрывает и IPv4-адреса, и настоящие адреса
+// IPv6, поэтому его нельзя привести к одному семейству.
+func TestParseAmbiguousMappedNetwork(t *testing.T) {
+	if _, err := ParseAddress("::ffff:0:0/95"); err == nil {
+		t.Fatal("expected an error for an ambiguous network")
+	}
+}
+
+// TestAddressMatchMappedIPv4 проверяет, что IPv4-mapped адрес и обычный
+// IPv4-адрес проверяются одинаково.
+func TestAddressMatchMappedIPv4(t *testing.T) {
+	network, err := ParseAddress("127.0.0.0/8")
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+	mapped := netip.MustParseAddr("::ffff:127.0.0.1")
+	if !network.Match(mapped, "") {
+		t.Error("the mapped address should match the IPv4 network")
+	}
+	if !network.Match(netip.MustParseAddr("127.0.0.1"), "") {
+		t.Error("the IPv4 address should match the IPv4 network")
+	}
+
+	exact, err := ParseAddress("127.0.0.1")
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+	if !exact.Match(mapped, "") {
+		t.Error("the mapped address should match the exact IPv4 address")
+	}
+}
+
+// TestAddressMatchIPv6MappedDoesNotMatchIPv6Network проверяет, что
+// канонизация не меняет поведение настоящих адресов IPv6.
+func TestAddressMatchIPv6MappedDoesNotMatchIPv6Network(t *testing.T) {
+	network, err := ParseAddress("2001:db8::/32")
+	if err != nil {
+		t.Fatalf("ParseAddress: %v", err)
+	}
+	if !network.Match(netip.MustParseAddr("2001:db8::1"), "") {
+		t.Error("the address should match the IPv6 network")
+	}
+	if network.Match(netip.MustParseAddr("::ffff:127.0.0.1"), "") {
+		t.Error("the mapped address should not match the IPv6 network")
+	}
+}
+
 func TestParsePortSpecs(t *testing.T) {
 	cases := []struct {
 		spec string
