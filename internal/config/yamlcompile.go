@@ -40,7 +40,7 @@ func (raw *rawConfig) compile(path string) (*Config, error) {
 		}
 	}
 
-	if len(settings.SocksAuth) > 0 {
+	if settings.SocksAuth != nil {
 		methods, err := parseMethodList(strings.Join(settings.SocksAuth, " "))
 		if err != nil {
 			return nil, fmt.Errorf("socks_auth: %w", err)
@@ -184,12 +184,7 @@ func (raw *rawSettings) applyLog(dst *LogConfig) error {
 	if rotation.MaxAgeDays < 0 {
 		return fmt.Errorf("log.rotation.max_age_days: negative value")
 	}
-	dst.Rotation = LogRotation{
-		MaxSizeMB:  rotation.MaxSizeMB,
-		MaxBackups: rotation.MaxBackups,
-		MaxAgeDays: rotation.MaxAgeDays,
-		Compress:   rotation.Compress,
-	}
+	dst.Rotation = LogRotation(rotation)
 	return nil
 }
 
@@ -321,7 +316,7 @@ func (r *rawRule) compile(kind RuleType) (*Rule, error) {
 	}
 	rule.ProxyProtocols = proxyProtocols
 
-	if len(r.SocksAuth) > 0 {
+	if r.SocksAuth != nil {
 		methods, err := parseMethodList(strings.Join(r.SocksAuth, " "))
 		if err != nil {
 			return nil, fmt.Errorf("socks_auth: %w", err)

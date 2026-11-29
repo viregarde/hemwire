@@ -10,6 +10,8 @@ import (
 
 // decision — результат применения правил.
 type decision struct {
+	// address — адрес, разрешённый selectAddress.
+	address netip.Addr
 	// Allowed сообщает, разрешён ли запрос.
 	Allowed bool
 	// Rule — правило, определившее исход.
@@ -215,7 +217,10 @@ func (rs *ruleSet) matchSocksAddress(info requestInfo, addr netip.Addr) decision
 //
 // Функция возвращает false, если достигнут предел сессий правила или если
 // ограничение частоты правила отклоняет сессию.
-func (rs *ruleSet) acquire(rule *config.Rule) bool {
+func (rs *ruleSet) acquire(rule *config.Rule) bool { return rs.acquireAttempt(rule, true) }
+
+// Одна авторизованная команда расходует окно частоты правила только один раз.
+func (rs *ruleSet) acquireAttempt(rule *config.Rule, charge bool) bool {
 	budget := rs.budgets[rule]
 	if budget == nil {
 		return true
@@ -228,7 +233,7 @@ func (rs *ruleSet) acquire(rule *config.Rule) bool {
 			return false
 		}
 	}
-	if rule.Throttle > 0 && rule.ThrottleInterval > 0 {
+	if charge && rule.Throttle > 0 && rule.ThrottleInterval > 0 {
 		state := &budget.throttle
 		now := nowSeconds()
 		if now >= state.reset {

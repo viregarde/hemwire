@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -225,13 +224,13 @@ func (a *udpAssociation) clientAddress() netip.AddrPort {
 	return a.clientAddr
 }
 
-// acceptSource сообщает, можно ли принять пакет с указанного источника.
+// allowsSource сообщает, можно ли принять пакет с указанного источника.
 //
 // Клиент указывает в запросе UDP ASSOCIATE адрес и порт, с которых он будет
 // отправлять пакеты. Пакеты с других адресов отбрасываются. Если клиент
 // источник не указал, адрес и порт запоминаются по первому пакету и далее
 // не меняются.
-func (a *udpAssociation) acceptSource(from netip.AddrPort) bool {
+func (a *udpAssociation) allowsSource(from netip.AddrPort) bool {
 	a.mu.Lock()
 	expected := a.expected
 	srcAddr := a.srcAddr
@@ -256,7 +255,6 @@ func (a *udpAssociation) acceptSource(from netip.AddrPort) bool {
 		}
 		return true
 	}
-	a.setSource(from)
 	return true
 }
 
@@ -304,13 +302,14 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 		// Ответы отправляются на адрес, с которого пришли пакеты: клиент
 		// использует собственный порт для UDP-обмена.
 		fromAddr := netip.AddrPortFrom(src, uint16(from.Port))
-		if !a.acceptSource(fromAddr) {
-			continue
-		}
 
 		request, err := socks.ParseUDPRequest(buf[:n])
 		if err != nil {
 			a.manager.server.logger.Debug("malformed udp request", "from", from.String(), "error", err.Error())
+			continue
+		}
+
+		if !a.allowsSource(fromAddr) {
 			continue
 		}
 
@@ -324,6 +323,7 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 			}
 			continue
 		}
+		a.setSource(fromAddr)
 		if payload == nil {
 			// Датаграмма ещё не собрана.
 			continue
@@ -354,50 +354,39 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 	}
 }
 
-// resolveUDPDestination возвращает адрес назначения и нормализованный домен.
-// Результат разрешения домена кэшируется на время ассоциации: единый
-// read-loop не выполняет повторный DNS для каждой датаграммы.
-func (a *udpAssociation) resolveUDPDestination(destination udpDestination, cfg *config.Config) (netip.AddrPort, string, error) {
-	if !destination.isDomain {
-		return destination.addr, "", nil
-	}
-	if destination.domain == "" {
-		return netip.AddrPort{}, "", errors.New("empty host name")
-	}
-
-	if dst, ok := a.resolved[destination]; ok {
-		return dst, destination.domain, nil
-	}
-	if limit := cfg.UDPMaxResolved; limit > 0 && len(a.resolved) >= limit {
-		return netip.AddrPort{}, "", errUDPResolvedLimit
-	}
-
-	server := a.manager.server
-	ctx, cancel := server.resolveContext(cfg)
-	resolved, err := server.resolveUDPAddr(ctx, destination.domain, destination.addr.Port())
-	cancel()
-	if err != nil {
-		return netip.AddrPort{}, "", err
-	}
-
-	return resolved, destination.domain, nil
-}
-
-// socketFor возвращает сокет назначения, создавая его при необходимости.
-//
-// Назначение каждого пакета проверяется по правилам socks: правило,
-// запрещающее доступ к некоторым адресам, действует и на трафик внутри
-// ассоциации. Проверка выполняется для каждого пакета, чтобы новые правила
-// применялись к уже открытым ассоциациям.
+// socketFor выбирает разрешённый адрес до закрепления имени. При повторном
+// запросе адрес не меняется, но проверяется текущим снимком правил.
 func (a *udpAssociation) socketFor(destination udpDestination, cfg *config.Config) (*udpSocket, error) {
-	dst, domain, err := a.resolveUDPDestination(destination, cfg)
-	if err != nil {
-		return nil, err
+	server := a.manager.server
+	rules := server.state.Load().rules
+	var candidates []netip.Addr
+	port := destination.addr.Port()
+	if !destination.isDomain {
+		candidates = []netip.Addr{destination.addr.Addr()}
+	} else if pinned, ok := a.resolved[destination]; ok {
+		candidates = []netip.Addr{pinned.Addr()}
+	} else {
+		if cfg.UDPMaxResolved > 0 && len(a.resolved) >= cfg.UDPMaxResolved {
+			return nil, errUDPResolvedLimit
+		}
+		ctx, cancel := server.resolveContext(cfg)
+		ips, err := server.resolveHost(ctx, destination.domain)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		candidates = orderAddrs(ips)
 	}
-
-	if !a.allowed(dst, domain) {
+	client := a.clientAddress()
+	info := requestInfo{Src: client.Addr().Unmap(), SrcPort: client.Port(), DstPort: port, Host: destination.domain,
+		Command: config.CmdUDPReply, Protocol: config.ProtoUDP, ProxyProtocol: config.SocksV5, Method: a.method, User: a.user}
+	d, ok := rules.selectAddress(info, targetPlan{addrs: candidates})
+	if !ok {
+		a.counter.RuleBlock()
+		server.logger.Warn("udp packet blocked", "client", client.String(), "target", destination.addr.String(), "domain", destination.domain, "rule", ruleDescription(d.Rule))
 		return nil, errUDPDenied
 	}
+	dst := netip.AddrPortFrom(d.address, port)
 	socket, err := a.destinationSocket(dst, cfg)
 	if err == nil && destination.isDomain {
 		a.resolved[destination] = dst
@@ -433,11 +422,20 @@ func (a *udpAssociation) destinationSocket(dst netip.AddrPort, cfg *config.Confi
 		network = "udp4"
 	}
 	var conn *net.UDPConn
+	var local *net.UDPAddr
 	var err error
+	if len(cfg.External) > 0 && cfg.ExternalRotation != "same-same" {
+		ip, err := externalAddress(a.manager.server.ctx, dst, cfg)
+		if err != nil {
+			a.manager.releaseSocket()
+			return nil, err
+		}
+		local = net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0))
+	}
 	if cfg.UDPConnectDst {
-		conn, err = net.DialUDP(network, nil, net.UDPAddrFromAddrPort(dst))
+		conn, err = net.DialUDP(network, local, net.UDPAddrFromAddrPort(dst))
 	} else {
-		conn, err = net.ListenUDP(network, nil)
+		conn, err = net.ListenUDP(network, local)
 	}
 	if err != nil {
 		a.manager.releaseSocket()
@@ -467,32 +465,6 @@ func (a *udpAssociation) destinationSocket(dst netip.AddrPort, cfg *config.Confi
 
 	go a.readFromTarget(socket)
 	return socket, nil
-}
-
-// allowed сообщает, разрешают ли правила socks трафик к назначению.
-func (a *udpAssociation) allowed(dst netip.AddrPort, domain string) bool {
-	clientAddr := a.clientAddress()
-	info := requestInfo{
-		Src:           clientAddr.Addr().Unmap(),
-		SrcPort:       clientAddr.Port(),
-		Dst:           dst.Addr().Unmap(),
-		DstPort:       dst.Port(),
-		Host:          domain,
-		Command:       config.CmdUDPReply,
-		Protocol:      config.ProtoUDP,
-		ProxyProtocol: config.SocksV5,
-		Method:        a.method,
-		User:          a.user,
-	}
-	decision := a.manager.server.state.Load().rules.matchSocks(info)
-	if !decision.Allowed {
-		a.counter.RuleBlock()
-		a.manager.server.logger.Warn("udp packet blocked",
-			"client", clientAddr.Addr().String(),
-			"target", dst.String(),
-			"rule", ruleDescription(decision.Rule))
-	}
-	return decision.Allowed
 }
 
 func (s *udpSocket) write(payload []byte) (int, error) {
@@ -647,22 +619,4 @@ func (a *udpAssociation) close() {
 		a.conn.Close()
 	}
 	a.manager.remove(a)
-}
-
-// resolveUDPAddr разрешает имя узла в адрес с портом.
-//
-// Адреса IPv4 предпочтительнее: связность IPv6 встречается реже, а сокет
-// UDP не устанавливает соединение, поэтому недоступность адреса заранее не
-// определить и перебор невозможен.
-func (s *Server) resolveUDPAddr(ctx context.Context, host string, port uint16) (netip.AddrPort, error) {
-	addrs, err := s.resolveHost(ctx, host)
-	if err != nil {
-		return netip.AddrPort{}, err
-	}
-	for _, addr := range addrs {
-		if addr.Is4() {
-			return netip.AddrPortFrom(addr, port), nil
-		}
-	}
-	return netip.AddrPortFrom(addrs[0], port), nil
 }

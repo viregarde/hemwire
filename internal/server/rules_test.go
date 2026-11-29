@@ -43,11 +43,11 @@ func TestBindPeerMustMatchReservedRule(t *testing.T) {
 
 func TestUDPSourceWithOnlyPort(t *testing.T) {
 	a := udpAssociation{manager: &udpManager{server: &Server{logger: logging.NewDiscard()}}, expected: netip.MustParseAddrPort("0.0.0.0:3456")}
-	if a.acceptSource(netip.MustParseAddrPort("192.0.2.1:4567")) {
+	if a.allowsSource(netip.MustParseAddrPort("192.0.2.1:4567")) {
 		t.Fatal("accepted wrong source port")
 	}
 	peer := netip.MustParseAddrPort("192.0.2.1:3456")
-	if !a.acceptSource(peer) || a.clientAddress() != peer {
+	if !a.allowsSource(peer) {
 		t.Fatal("expected actual endpoint for replies")
 	}
 }

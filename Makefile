@@ -54,7 +54,7 @@ check: vet
 
 ## install: установить сервер
 .PHONY: install
-install:
+install: build
 	install -d $(DESTDIR)/usr/local/bin
 	install -m 0755 $(BINARY) $(DESTDIR)/usr/local/bin/hemwire
 

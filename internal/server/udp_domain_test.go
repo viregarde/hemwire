@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"hemwire/internal/config"
 	"hemwire/internal/logging"
 	"hemwire/internal/socks"
 )
@@ -20,9 +21,13 @@ func TestServerUDPDomainResolvedOnce(t *testing.T) {
 	if !ok {
 		t.Fatal("invalid UDP echo address")
 	}
-	resolver := &staticResolver{addrs: []netip.Addr{echoIP.Unmap()}}
+	blockedIP := netip.MustParseAddr("192.0.2.7")
+	resolver := &staticResolver{addrs: []netip.Addr{blockedIP, echoIP.Unmap()}}
 
 	cfg := defaultConfig()
+	blocked := *cfg.SocksRules[0]
+	blocked.Action, blocked.To = config.Block, config.Address{Kind: config.KindIP, Addr: blockedIP}
+	cfg.SocksRules = append([]*config.Rule{&blocked}, cfg.SocksRules...)
 	srv, err := New(Options{
 		Config: cfg, Logger: logging.NewDiscard(), Workers: 1, Resolver: resolver,
 	})

@@ -203,8 +203,3 @@ var ErrAddressNotSupported = errors.New("address type not supported")
 func malformedf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrMalformed, fmt.Sprintf(format, args...))
 }
-
-// portString форматирует порт для использования в сообщениях об ошибках.
-func portString(port uint16) string {
-	return strconv.Itoa(int(port))
-}

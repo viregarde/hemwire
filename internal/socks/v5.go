@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strings"
 	"time"
 )
 
@@ -221,10 +220,4 @@ func FormatTarget(target Target) string {
 		return target.Domain
 	}
 	return target.Addr.String()
-}
-
-// NormalizeDomain переводит доменное имя в нижний регистр и убирает
-// завершающую точку.
-func NormalizeDomain(domain string) string {
-	return strings.ToLower(strings.TrimSuffix(domain, "."))
 }

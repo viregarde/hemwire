@@ -350,6 +350,20 @@ func TestParseUDPRequestIPv6Mapped(t *testing.T) {
 	}
 }
 
+func TestShortDomainDatagrams(t *testing.T) {
+	for n := 0; n <= 2; n++ {
+		packet := append([]byte{0, 0, 0, 3, 1, 'X', 0, 53}, make([]byte, n)...)
+		r, err := ParseUDPRequest(packet)
+		if err != nil || r.DstDomain != "x" || len(r.Data) != n {
+			t.Fatalf("size %d: %v %v", n, r, err)
+		}
+		packet[1] = 1
+		if _, err := ParseUDPRequest(packet); err == nil {
+			t.Fatal("accepted reserved bytes")
+		}
+	}
+}
+
 func TestParseUDPRequestFragmented(t *testing.T) {
 	// Фрагмент с номером один разбирается: номер сохраняется.
 	data := []byte{0, 0, 1, 1, 93, 184, 216, 34, 0x00, 0x50}
@@ -379,12 +393,8 @@ func TestParseUDPRequestFragInvalid(t *testing.T) {
 	// помещается в семь битов и лежит в пределах от 1 до 127. Значение с
 	// признаком конца и нулевым номером недопустимо.
 	data := []byte{0, 0, 0x80, 1, 93, 184, 216, 34, 0x00, 0x50}
-	req, err := ParseUDPRequest(data)
-	if err != nil {
-		t.Fatalf("ParseUDPRequest: %v", err)
-	}
-	if number, last := req.Fragment(); number != 0 || !last {
-		t.Errorf("Fragment() = %d, %v, want 0, true", number, last)
+	if _, err := ParseUDPRequest(data); err == nil {
+		t.Fatal("accepted invalid fragment")
 	}
 }
 

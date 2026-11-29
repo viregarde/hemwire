@@ -68,11 +68,5 @@ func parsePortRange(value string) (uint16, uint16, error) {
 
 // splitList разбивает значение по пробелам и запятым.
 func splitList(value string) []string {
-	var out []string
-	for _, field := range strings.FieldsFunc(value, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == ',' || r == '\n'
-	}) {
-		out = append(out, field)
-	}
-	return out
+	return strings.FieldsFunc(value, func(r rune) bool { return r == ' ' || r == '\t' || r == ',' || r == '\n' })
 }

@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"net/netip"
 	"strings"
 )
 
@@ -294,9 +293,4 @@ func parseProxyProtocolList(value string) ([]ProxyProtocol, error) {
 		}
 	}
 	return out, nil
-}
-
-// addressOf возвращает адрес клиентского соединения.
-func addressOf(addr netip.Addr) Address {
-	return Address{Kind: KindIP, Addr: addr, Text: addr.String()}
 }

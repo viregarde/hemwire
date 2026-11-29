@@ -83,3 +83,27 @@ func TestRoutePrefersKernelSource(t *testing.T) {
 		t.Error("route accepted an incompatible address family")
 	}
 }
+
+func TestPendingBindReleasedOnClientClose(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Timeout.Connect = 0
+	cfg.MaxSessions = 1
+	srv, addr := testServer(t, cfg)
+	client, _, _ := bindRequest(t, addr, netip.AddrPort{})
+	second := sendBindRequest(t, addr, netip.AddrPort{})
+	var reply [10]byte
+	if _, err := io.ReadFull(second, reply[:]); err != nil || reply[1] == 0 {
+		t.Fatalf("first reply when full: %v, %v", reply, err)
+	}
+	client.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.activeSessions.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	srv.connMu.Lock()
+	listeners := len(srv.bindListeners)
+	srv.connMu.Unlock()
+	if listeners != 0 || srv.activeSessions.Load() != 0 {
+		t.Fatal("disconnected BIND retained listener or session")
+	}
+}

@@ -98,23 +98,6 @@ func ParsePort(spec string) (PortSpec, error) {
 		return AnyPort(), nil
 	}
 
-	// Диапазон: «низкая-высокая».
-	if strings.Contains(text, "-") {
-		parts := strings.SplitN(text, "-", 2)
-		low, err := parsePortNumber(parts[0])
-		if err != nil {
-			return PortSpec{}, fmt.Errorf("invalid port range %q: %w", text, err)
-		}
-		high, err := parsePortNumber(parts[1])
-		if err != nil {
-			return PortSpec{}, fmt.Errorf("invalid port range %q: %w", text, err)
-		}
-		if low > high {
-			low, high = high, low
-		}
-		return PortSpec{Op: OpRange, Low: low, High: high, Text: text}, nil
-	}
-
 	// Оператор сравнения.
 	for _, op := range []struct {
 		token string
@@ -135,6 +118,26 @@ func ParsePort(spec string) (PortSpec, error) {
 			}
 			return PortSpec{Op: op.op, Port: port, Text: text}, nil
 		}
+	}
+
+	// Диапазон: «низкая-высокая».
+	if strings.Contains(text, "-") {
+		if n, ok := lookupService(text); ok {
+			return PortSpec{Op: OpEQ, Port: n, Text: text}, nil
+		}
+		parts := strings.SplitN(text, "-", 2)
+		low, err := parsePortNumber(parts[0])
+		if err != nil {
+			return PortSpec{}, fmt.Errorf("invalid port range %q: %w", text, err)
+		}
+		high, err := parsePortNumber(parts[1])
+		if err != nil {
+			return PortSpec{}, fmt.Errorf("invalid port range %q: %w", text, err)
+		}
+		if low > high {
+			low, high = high, low
+		}
+		return PortSpec{Op: OpRange, Low: low, High: high, Text: text}, nil
 	}
 
 	port, err := parsePortNumber(text)

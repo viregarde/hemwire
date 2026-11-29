@@ -79,6 +79,8 @@ type Entry struct {
 // File безопасен для одновременного использования.
 type File struct {
 	users map[string]Entry
+	// Неподдерживаемая запись затеняет пароль из предыдущего файла.
+	disabled map[string]bool
 	// sources — список файлов, из которых собран снимок, в порядке
 	// загрузки.
 	sources []string
@@ -100,6 +102,7 @@ const dummyPasswordHash = "$2y$05$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZII
 func New() *File {
 	return &File{
 		users:     make(map[string]Entry),
+		disabled:  make(map[string]bool),
 		dummyHash: dummyPasswordHash,
 	}
 }
@@ -241,12 +244,15 @@ func Parse(r io.Reader) (*File, []string, error) {
 		if err != nil {
 			detail := fmt.Errorf("line %d: user %q: %w", line, user, err)
 			if errors.Is(err, errUnsupportedScheme) {
+				delete(f.users, user)
+				f.disabled[user] = true
 				f.warnings = append(f.warnings, detail.Error())
 			} else if firstErr == nil {
 				firstErr = detail
 			}
 			continue
 		}
+		delete(f.disabled, user)
 		f.users[user] = Entry{Scheme: scheme, Hash: hash}
 	}
 	if err := sc.Err(); err != nil {
@@ -285,6 +291,9 @@ func LoadFiles(paths []string) (*File, error) {
 		f, err := LoadFile(path)
 		if err != nil {
 			return nil, err
+		}
+		for user := range f.disabled {
+			delete(merged.users, user)
 		}
 		for user, entry := range f.users {
 			merged.users[user] = entry

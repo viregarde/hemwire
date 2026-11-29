@@ -1108,6 +1108,7 @@ func TestAnonymousRequestWithRulePasswordFile(t *testing.T) {
 	writeHtpasswd(t, path, map[string]string{"alice": "secret"})
 	protected := *cfg.SocksRules[0]
 	protected.PasswordFiles = []string{path}
+	protected.Throttle, protected.ThrottleInterval = 1, 60
 	protected.Commands = []config.Command{config.CmdConnect, config.CmdBind, config.CmdUDPAssociate}
 	cfg.SocksRules = append([]*config.Rule{&protected}, cfg.SocksRules...)
 	srv, addr := testServer(t, cfg)
@@ -1125,6 +1126,10 @@ func TestAnonymousRequestWithRulePasswordFile(t *testing.T) {
 		}
 	}
 	state := srv.state.Load()
+	if !state.rules.acquire(&protected) {
+		t.Fatal("an unauthenticated request consumed the protected rule's throttle")
+	}
+	state.rules.release(&protected)
 	for _, cmd := range []config.Command{config.CmdConnect, config.CmdBind} {
 		info := requestInfo{Src: netip.MustParseAddr("127.0.0.1"), Method: "none", Command: cmd, ProxyProtocol: config.SocksV4, Protocol: config.ProtoTCP}
 		d := state.rules.matchSocksAddress(info, info.Src)
@@ -2584,6 +2589,14 @@ func TestServerUDPAssociateSourceFixed(t *testing.T) {
 	// Запрос без указания источника: нулевой адрес и порт.
 	_, _, udpPort := openUDPAssociationWithTarget(t, proxyAddr, netip.AddrPort{})
 
+	bad, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(udpPort)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bad.Close()
+	if _, err := bad.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
 	// Первый пакет определяет источник.
 	first, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0})
 	if err != nil {
@@ -3715,6 +3728,16 @@ func TestServerCloseWithActiveBind(t *testing.T) {
 	if secondReply[1] != byte(socks.RepSuccess) {
 		t.Fatalf("second reply code = %d, want 0", secondReply[1])
 	}
+	srv.connMu.Lock()
+	pending := len(srv.bindListeners)
+	srv.connMu.Unlock()
+	if pending != 0 {
+		t.Fatal("accepted BIND listener is still registered")
+	}
+	if extra, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", listenPort), time.Second); err == nil {
+		extra.Close()
+		t.Fatal("accepted BIND listener is still open")
+	}
 	if _, err := peer.Write([]byte("ping")); err != nil {
 		t.Fatalf("Write peer: %v", err)
 	}
@@ -3731,5 +3754,20 @@ func TestServerCloseWithActiveBind(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close waits for the unregistered BIND peer")
+	}
+}
+
+func TestConnectFallbackChargesThrottleOnce(t *testing.T) {
+	_, port := echoServerPort(t)
+	cfg := defaultConfig()
+	cfg.SocksRules[0].Throttle = 1
+	cfg.SocksRules[0].ThrottleInterval = 60
+	srv, proxy := testServer(t, cfg)
+	srv.resolver = &staticResolver{addrs: []netip.Addr{netip.MustParseAddr("127.0.0.2"), netip.MustParseAddr("127.0.0.1")}}
+	if got := connectRequestDomain(t, proxy, "example.test", port); got != byte(socks.RepSuccess) {
+		t.Fatalf("fallback failed: %d", got)
+	}
+	if got := connectRequestDomain(t, proxy, "example.test", port); got != byte(socks.RepNotAllowed) {
+		t.Fatalf("next request not throttled: %d", got)
 	}
 }

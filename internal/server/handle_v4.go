@@ -127,6 +127,7 @@ func (s *Server) handleConnectV4(conn net.Conn, reader *bufio.Reader, req *socks
 	rules := state.rules
 	deadline := connectDeadline(cfg)
 
+	charged := make(map[*config.Rule]bool)
 	var lastErr error
 	var blocked *config.Rule
 	for _, addr := range plan.addrs {
@@ -137,12 +138,16 @@ func (s *Server) handleConnectV4(conn net.Conn, reader *bufio.Reader, req *socks
 		}
 		// Пределы правила socks: число одновременных сессий и частоту их
 		// установления. Правило резервирует место на время сессии.
-		if !rules.acquire(decision.Rule) {
+		if !rules.acquireAttempt(decision.Rule, !charged[decision.Rule]) {
 			s.counters.RuleBlock()
 			s.logger.Warn("request rejected by session limit", "client", remote.String(),
 				"rule", ruleDescription(decision.Rule))
 			blocked = decision.Rule
 			continue
+		}
+
+		if decision.Rule.Throttle > 0 {
+			charged[decision.Rule] = true
 		}
 
 		// Таймаут установки соединения: правило переопределяет общий.
@@ -232,9 +237,9 @@ func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Re
 		_ = socks.WriteReply4(conn, replyForDialError(err), netip.AddrPort{})
 		return
 	}
-	defer s.closeTrackedListener(listener)
 
 	if err := socks.WriteReply4(conn, socks.RepSuccess, tcpAddrPort(listener.Addr())); err != nil {
+		s.closeTrackedListener(listener)
 		return
 	}
 
@@ -243,7 +248,7 @@ func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Re
 	defer s.counters.SessionEnd()
 
 	// Подключение принимается только от стороны, указанной в запросе.
-	peer, err := s.acceptBindPhase(conn, listener, expected, info, state, rule)
+	peer, early, err := s.acceptBindPhase(conn, listener, expected, info, state, rule)
 	if err != nil {
 		_ = socks.WriteReply4(conn, socks.RepFailure, netip.AddrPort{})
 		return
@@ -261,6 +266,7 @@ func (s *Server) handleBindV4(conn net.Conn, reader *bufio.Reader, req *socks.Re
 	// принятому участнику: посторонний, отклонённый проверкой источника,
 	// их не получает.
 	payload := takePendingPayload(reader)
+	payload.data = append(payload.data, early...)
 	if !payload.empty() {
 		if _, err := payload.forward(peer, s.counters); err != nil {
 			s.logger.Debug("failed to send the pending payload", "client", remote.String(), "error", err.Error())

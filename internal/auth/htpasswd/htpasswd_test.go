@@ -181,6 +181,23 @@ func TestMalformedKnownHashRejectsMergedFiles(t *testing.T) {
 	}
 }
 
+func TestUnsupportedOverrideDisablesEarlierEntry(t *testing.T) {
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	for path, text := range map[string]string{first: "alice:before\nbob:keep\n", second: "alice:$7$unsupported\n"} {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := LoadFiles([]string{first, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Has("alice") || !f.Has("bob") || len(f.Warnings()) != 1 {
+		t.Fatal("unsupported override must disable only the shadowed entry")
+	}
+}
+
 func TestLoadFileMissing(t *testing.T) {
 	if _, err := LoadFile(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("LoadFile: expected error for missing file")

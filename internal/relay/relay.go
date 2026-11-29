@@ -192,7 +192,7 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 	go func() {
 		n, err := relay(target, client, zeroCopy, activity)
 		result.BytesToTarget = n
-		result.ErrClient = err
+		result.ErrTarget = err
 		if counter != nil {
 			counter.AddIn(n)
 		}
@@ -210,7 +210,7 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 	go func() {
 		n, err := relay(client, target, zeroCopy, activity)
 		result.BytesToClient = n
-		result.ErrTarget = err
+		result.ErrClient = err
 		if counter != nil {
 			counter.AddOut(n)
 		}

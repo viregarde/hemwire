@@ -218,41 +218,40 @@ func TestRelayUsesSplice(t *testing.T) {
 // TestRelayPropagatesHalfClose проверяет, что конец потока назначения
 // доходит до клиента.
 func TestRelayPropagatesHalfClose(t *testing.T) {
-	sink, stopSink := startServer(t, func(c net.Conn) {
-		io.Copy(io.Discard, c)
-	})
-	defer stopSink()
+	client, clientPeer := tcpBenchPair(t)
+	target, targetPeer := tcpBenchPair(t)
+	defer clientPeer.Close()
+	defer targetPeer.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	clientPeer.SetDeadline(deadline)
+	targetPeer.SetDeadline(deadline)
+	done := make(chan Result, 1)
+	go func() { done <- Relay(Wrap(client), Wrap(target), 0, nil) }()
 
-	client, err := net.Dial("tcp", sink)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
+	if err := targetPeer.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
 	}
-	defer client.Close()
-
-	target, err := net.Dial("tcp", sink)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
+	var buf [1]byte
+	if n, err := clientPeer.Read(buf[:]); n != 0 || err != io.EOF {
+		t.Fatalf("half-close: n=%d, err=%v", n, err)
 	}
-	defer target.Close()
-
-	go Relay(Wrap(client), Wrap(target), 0, nil)
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		// Полузакрываем назначение; перенаправление должно завершить и
-		// сторону клиента.
-		target.(*net.TCPConn).CloseWrite()
-	}()
-
-	client.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 1)
-	_, err = client.Read(buf)
-	if err != nil && err != io.EOF {
-		t.Fatalf("Read: %v", err)
+	if _, err := clientPeer.Write([]byte{'x'}); err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
+	if _, err := io.ReadFull(targetPeer, buf[:]); err != nil || buf[0] != 'x' {
+		t.Fatalf("reverse direction: %q, %v", buf, err)
+	}
+	if err := clientPeer.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-done:
+		if r.ErrClient != nil || r.ErrTarget != nil {
+			t.Fatalf("Relay: %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Relay did not stop")
+	}
 }
 
 // TestRelayLargeTransfer проверяет передачу большого объёма данных.
@@ -505,8 +504,8 @@ func TestRelayStopsBothDirectionsOnError(t *testing.T) {
 	}()
 	select {
 	case result := <-done:
-		if !errors.Is(result.ErrClient, injected) {
-			t.Fatalf("ErrClient = %v, want injected error", result.ErrClient)
+		if !errors.Is(result.ErrTarget, injected) {
+			t.Fatalf("ErrTarget = %v, want injected error", result.ErrTarget)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Relay waits for the second direction after a fatal error")

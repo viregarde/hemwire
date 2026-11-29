@@ -105,6 +105,27 @@ func TestParseSingleDocument(t *testing.T) {
 	}
 }
 
+func TestRejectIneffectiveConfiguration(t *testing.T) {
+	for _, text := range []string{"max_sessions: -1", "timeouts: {connect: -1}", "socks_auth: []", "external: [bad-ip]", "client_rules: [{action: pass, socks_auth: [username]}]", "client_rules: [{action: pass, password_files: [/invalid]}]"} {
+		parseStringError(t, text)
+	}
+	for _, name := range []string{"Example.COM.", ".Example.COM.", "localhost"} {
+		a, err := ParseAddress(name)
+		if err != nil || !a.Match(netip.Addr{}, strings.ToLower(strings.Trim(name, "."))) {
+			t.Errorf("host rule %q: %v %v", name, a, err)
+		}
+	}
+	if _, err := ParseAddress("[2001:db8::]/32"); err != nil {
+		t.Error(err)
+	}
+	if n, ok := lookupService("http-alt"); ok {
+		spec, err := ParsePort("http-alt")
+		if err != nil || !spec.Match(n) {
+			t.Errorf("service: %v %v", spec, err)
+		}
+	}
+}
+
 func TestSystemdProfileListensOnlyOnLoopback(t *testing.T) {
 	cfg, err := Parse(filepath.Join("..", "..", "systemd", "hemwire.yaml"))
 	if err != nil {

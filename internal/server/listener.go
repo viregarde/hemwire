@@ -107,7 +107,7 @@ func (l *listenerSet) acceptLoop(ln net.Listener) {
 		conn, err := ln.Accept()
 		if err != nil {
 			var ne net.Error
-			if (errors.As(err, &ne) && ne.Temporary()) || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			if (errors.As(err, &ne) && ne.Timeout()) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
 				timer := time.NewTimer(delay)
 				select {
 				case <-timer.C:

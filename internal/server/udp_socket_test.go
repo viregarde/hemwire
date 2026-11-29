@@ -66,6 +66,7 @@ func TestUDPConnectDstModes(t *testing.T) {
 		t.Run(fmt.Sprint(connected), func(t *testing.T) {
 			cfg := defaultConfig()
 			cfg.UDPConnectDst = connected
+			cfg.External = []string{"127.0.0.2"}
 			srv, addr := testServer(t, cfg)
 			_, _, port := openUDPAssociation(t, addr)
 			client, err := net.Dial("udp4", fmt.Sprintf("127.0.0.1:%d", port))
@@ -90,6 +91,9 @@ func TestUDPConnectDstModes(t *testing.T) {
 			_, src, err := peer.ReadFromUDP(make([]byte, 32))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !src.IP.Equal(net.IPv4(127, 0, 0, 2)) {
+				t.Fatalf("unexpected UDP source: %s", src)
 			}
 			var remote net.Addr
 			srv.udp.mu.Lock()

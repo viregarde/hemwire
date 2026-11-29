@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"hemwire/internal/config"
+	"hemwire/internal/hostname"
 	"hemwire/internal/socks"
 )
 
@@ -33,7 +34,11 @@ type targetPlan struct {
 func (s *Server) prepareTarget(target socks.Target, cfg *config.Config) (targetPlan, error) {
 	plan := targetPlan{port: target.Port}
 	if target.Domain != "" {
-		plan.host = socks.NormalizeDomain(target.Domain)
+		name, err := hostname.Canonical(target.Domain)
+		if err != nil {
+			return plan, err
+		}
+		plan.host = name
 		ctx, cancel := s.resolveContext(cfg)
 		defer cancel()
 		addrs, err := s.resolveHost(ctx, plan.host)

@@ -14,14 +14,6 @@ import (
 	"hemwire/internal/socks"
 )
 
-// authResult описывает результат аутентификации.
-type authResult struct {
-	// Method — использованный метод.
-	Method string
-	// User — имя аутентифицированного пользователя, если он есть.
-	User string
-}
-
 // selectMethod выбирает используемый метод аутентификации.
 //
 // Методы конфигурации перебираются в порядке предпочтения; выбирается первый
@@ -75,19 +67,6 @@ func (s *Server) authenticateRule(credentials *credentialSet, rule *config.Rule,
 	}
 	defer s.releaseAuth()
 	return credentials.verifyRule(rule, user, password)
-}
-
-// userAllowed сообщает, разрешает ли правило заданного пользователя.
-func userAllowed(rule *config.Rule, user string) bool {
-	if rule == nil || len(rule.Users) == 0 {
-		return true
-	}
-	for _, u := range rule.Users {
-		if u == user {
-			return true
-		}
-	}
-	return false
 }
 
 // dialTarget открывает соединение с назначением запроса.

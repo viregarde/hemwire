@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"hemwire/internal/hostname"
 )
 
 // AddressKind классифицирует назначение спецификации адреса.
@@ -76,16 +78,20 @@ func ParseAddress(spec string) (Address, error) {
 
 	// Начальная точка обозначает домен и все его поддомены.
 	if strings.HasPrefix(text, ".") {
-		name := strings.ToLower(strings.TrimPrefix(text, "."))
-		if name == "" {
-			return Address{}, fmt.Errorf("empty domain name")
+		name, err := hostname.Canonical(text[1:])
+		if err != nil {
+			return Address{}, err
 		}
 		return Address{Kind: KindDomain, Name: name, Text: text}, nil
 	}
 
 	// Сеть в нотации CIDR.
 	if strings.Contains(text, "/") {
-		prefix, err := netip.ParsePrefix(strings.Trim(text, "[]"))
+		network := text
+		if addr, bits, ok := strings.Cut(text, "]/"); ok && strings.HasPrefix(addr, "[") {
+			network = addr[1:] + "/" + bits
+		}
+		prefix, err := netip.ParsePrefix(network)
 		if err != nil {
 			return Address{}, fmt.Errorf("invalid network %q: %w", text, err)
 		}
@@ -109,7 +115,7 @@ func ParseAddress(spec string) (Address, error) {
 	}
 
 	// Список кодов стран: «RU» или «RU,KZ».
-	if codes, err := ParseGeoCodes(text); err == nil {
+	if codes, err := ParseGeoCodes(text); err == nil && (strings.Contains(text, ",") || len(text) == 2 || text == strings.ToUpper(text)) {
 		return Address{Kind: KindGeo, GeoCodes: codes, Text: text}, nil
 	}
 
@@ -120,7 +126,10 @@ func ParseAddress(spec string) (Address, error) {
 		return Address{}, fmt.Errorf("invalid IP address %q", text)
 	}
 
-	name := strings.ToLower(text)
+	name, err := hostname.Canonical(text)
+	if err != nil {
+		return Address{}, err
+	}
 	return Address{Kind: KindHost, Name: name, Text: text}, nil
 }
 
@@ -169,11 +178,6 @@ func isGeoCode(code string) bool {
 		}
 	}
 	return hasLetter
-}
-
-// isAlpha сообщает, является ли символ буквой латинского алфавита.
-func isAlpha(c byte) bool {
-	return c >= 'A' && c <= 'Z'
 }
 
 // looksLikeIP сообщает, подразумевается ли под текстом IP-адрес.

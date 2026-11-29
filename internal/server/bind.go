@@ -1,8 +1,10 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -29,14 +31,52 @@ func (s *Server) listenBind(conn net.Conn) (net.Listener, error) {
 
 // acceptBindPhase отделяет срок ожидания участника от срока записи второго
 // ответа. Нулевой таймаут согласования не ограничивает запись ответа.
-func (s *Server) acceptBindPhase(conn net.Conn, listener net.Listener, expected bindExpectationSet, info requestInfo, state *runtimeConfig, rule *config.Rule) (net.Conn, error) {
+func (s *Server) acceptBindPhase(conn net.Conn, listener net.Listener, expected bindExpectationSet, info requestInfo, state *runtimeConfig, rule *config.Rule) (net.Conn, []byte, error) {
 	_ = conn.SetDeadline(time.Time{})
 	bindDeadline(listener, connectTimeout(rule, state.cfg))
+	// Чтение управляющего канала прерывает Accept при EOF. Ранние данные
+	// сохраняем до передачи участнику, но не накапливаем без ограничения.
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	finished := make(chan readResult, 1)
+	go func() {
+		var data []byte
+		var buf [4096]byte
+		for {
+			n, err := conn.Read(buf[:])
+			if len(data)+n > 65535 {
+				err = errors.New("too much pending BIND data")
+			} else {
+				data = append(data, buf[:n]...)
+			}
+			if err != nil {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					err = nil
+				} else {
+					_ = listener.Close()
+				}
+				finished <- readResult{data, err}
+				return
+			}
+		}
+	}()
 	peer, err := s.acceptBind(listener, expected, info, state.rules, rule)
+	s.closeTrackedListener(listener)
+	_ = conn.SetReadDeadline(time.Now())
+	r := <-finished
+	_ = conn.SetReadDeadline(time.Time{})
 	if timeout := state.cfg.Timeout.NegotiateDuration(); timeout > 0 {
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
-	return peer, err
+	if r.err != nil {
+		if peer != nil {
+			peer.Close()
+		}
+		return nil, nil, r.err
+	}
+	return peer, r.data, err
 }
 
 // acceptBind принимает соединение для запроса BIND.

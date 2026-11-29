@@ -2,9 +2,11 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // resolve проверяет конфигурацию и подставляет вычисляемые значения.
@@ -71,6 +73,19 @@ func (c *Config) resolve() error {
 	if c.UDPPortLow != 0 && c.UDPPortHigh != 0 && c.UDPPortLow > c.UDPPortHigh {
 		c.UDPPortLow, c.UDPPortHigh = c.UDPPortHigh, c.UDPPortLow
 	}
+	for _, address := range c.External {
+		if _, err := netip.ParseAddr(address); err != nil {
+			return fmt.Errorf("external: invalid IP address %q", address)
+		}
+	}
+	for _, value := range []int{c.Timeout.Negotiate, c.Timeout.Connect, c.Timeout.IO, c.Timeout.IOTCP, c.Timeout.IOUDP, c.Timeout.TCPFinWait} {
+		if !validSeconds(value) {
+			return fmt.Errorf("timeouts: seconds out of range: %d", value)
+		}
+	}
+	if c.MaxSessions < 0 {
+		return fmt.Errorf("max_sessions must not be negative")
+	}
 	if c.MaxConnections < 0 {
 		return fmt.Errorf("max_connections must not be negative")
 	}
@@ -89,6 +104,8 @@ func (c *Config) resolve() error {
 	return nil
 }
 
+func validSeconds(n int) bool { return n >= 0 && int64(n) <= math.MaxInt64/int64(time.Second) }
+
 // validate проверяет непротиворечивость правила.
 func (r *Rule) validate() error {
 	if err := r.ValidateReplyPolicy(); err != nil {
@@ -105,6 +122,9 @@ func (r *Rule) validate() error {
 			return fmt.Errorf("client rules cannot restrict the user")
 		}
 	}
+	if !validSeconds(r.TimeoutIO) || !validSeconds(r.TimeoutConnect) || !validSeconds(r.ThrottleInterval) {
+		return fmt.Errorf("rule timeout or throttle interval out of range")
+	}
 	if r.MaxSessions < 0 {
 		return fmt.Errorf("negative session limit")
 	}
@@ -120,6 +140,9 @@ func (r *Rule) validate() error {
 // ValidateReplyPolicy отклоняет ограничения, которые сервер не может
 // применить после согласования. Используется и для программной конфигурации.
 func (r *Rule) ValidateReplyPolicy() error {
+	if r.Type == ClientRule && (len(r.PasswordFiles) > 0 || len(r.SocksAuth) > 0 || len(r.Protocols) > 0 || r.TimeoutIO != 0 || r.TimeoutConnect != 0 || r.UDPPortLow != 0 || r.UDPPortHigh != 0) {
+		return fmt.Errorf("password_files, socks_auth, protocol, timeouts and udp_port_range belong in socks_rules, not client_rules")
+	}
 	for _, cmd := range r.Commands {
 		if cmd == CmdBindReply {
 			return fmt.Errorf("command bindreply is not supported")

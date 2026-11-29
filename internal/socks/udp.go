@@ -3,6 +3,8 @@ package socks
 import (
 	"encoding/binary"
 	"net/netip"
+
+	"hemwire/internal/hostname"
 )
 
 const (
@@ -55,14 +57,17 @@ func (u *UDPRequest) Host() string {
 // Возвращаемый запрос указывает внутрь buf и остаётся действительным, пока
 // buf не изменяется.
 func ParseUDPRequest(buf []byte) (*UDPRequest, error) {
-	if len(buf) < 10 {
+	if len(buf) < 4 {
 		return nil, malformedf("UDP request of %d bytes is too short", len(buf))
 	}
 	frag := buf[2]
 	// Номер фрагмента занимает семь младших битов и лежит в пределах от 1
 	// до 127; старший бит означает конец последовательности.
-	if number := frag & 0x7f; number > UDPFragMax {
-		return nil, malformedf("invalid fragment number %d in UDP request", number)
+	if buf[0] != 0 || buf[1] != 0 {
+		return nil, malformedf("invalid reserved bytes in UDP request")
+	}
+	if frag == UDPFragEOL {
+		return nil, malformedf("final UDP fragment has zero sequence number")
 	}
 
 	req := &UDPRequest{Frag: frag}
@@ -85,14 +90,21 @@ func ParseUDPRequest(buf []byte) (*UDPRequest, error) {
 		req.Dst = netip.AddrPortFrom(addr.Unmap(), binary.BigEndian.Uint16(buf[20:22]))
 		req.Data = buf[22:]
 	case AtypDomain:
+		if len(buf) < 5 {
+			return nil, malformedf("missing UDP domain length")
+		}
 		nameLen := int(buf[4])
 		if nameLen == 0 {
 			return nil, malformedf("empty host name in UDP request")
 		}
-		if len(buf) < 10+nameLen {
+		if len(buf) < 7+nameLen {
 			return nil, malformedf("UDP request is too short for a host name")
 		}
-		req.DstDomain = string(buf[5 : 5+nameLen])
+		name, err := hostname.Canonical(string(buf[5 : 5+nameLen]))
+		if err != nil {
+			return nil, malformedf("invalid host name in UDP request")
+		}
+		req.DstDomain = name
 		portOffset := 5 + nameLen
 		req.Dst = netip.AddrPortFrom(netip.Addr{}, binary.BigEndian.Uint16(buf[portOffset:portOffset+2]))
 		req.Data = buf[portOffset+2:]

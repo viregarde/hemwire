@@ -105,6 +105,9 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 		}
 		// Пределы правила socks действуют и для команды BIND: место
 		// резервируется на одном снимке правил, на котором выбрано правило.
+		if !s.confirmRule(conn, decision.Rule, user, password, verified, remote, state) {
+			return
+		}
 		rules := state.rules
 		if !rules.acquire(decision.Rule) {
 			s.counters.RuleBlock()
@@ -114,9 +117,6 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		defer rules.release(decision.Rule)
-		if !s.confirmRule(conn, decision.Rule, user, password, verified, remote, state) {
-			return
-		}
 		s.handleBind(conn, reader, req, plan, info, decision.Rule, state)
 	case socks.CmdUDPAssociate:
 		decision, ok := state.rules.selectAddress(info, plan)
@@ -127,6 +127,9 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		// Пределы правила socks действуют и для команды UDP ASSOCIATE.
+		if !s.confirmRule(conn, decision.Rule, user, password, verified, remote, state) {
+			return
+		}
 		rules := state.rules
 		if !rules.acquire(decision.Rule) {
 			s.counters.RuleBlock()
@@ -136,9 +139,6 @@ func (s *Server) handleV5(conn net.Conn, reader *bufio.Reader, remote netip.Addr
 			return
 		}
 		defer rules.release(decision.Rule)
-		if !s.confirmRule(conn, decision.Rule, user, password, verified, remote, state) {
-			return
-		}
 		s.handleUDPAssociate(conn, req, remote, remotePort, method, user, decision.Rule, cfg)
 	default:
 		_ = socks.WriteReply(conn, socks.RepCommandNotSupported, netip.AddrPort{})
@@ -175,6 +175,7 @@ func (rules *ruleSet) selectAddress(info requestInfo, plan targetPlan) (decision
 	for _, addr := range plan.addrs {
 		last = rules.matchSocksAddress(info, addr)
 		if last.Allowed {
+			last.address = addr
 			return last, true
 		}
 	}
@@ -214,26 +215,6 @@ func (s *Server) replyRequestError(conn net.Conn, remote netip.Addr, err error) 
 		_ = socks.WriteReply(conn, socks.RepAddressNotSupported, netip.AddrPort{})
 	}
 	s.logger.Debug("failed to read the request", "client", remote.String(), "error", err.Error())
-}
-
-// evaluateRequest оценивает правила socks для запроса.
-func (s *Server) evaluateRequest(req *socks.Request, remote netip.Addr, remotePort uint16, method, user string) decision {
-	info := requestInfo{
-		Src:           remote,
-		SrcPort:       remotePort,
-		Dst:           req.Target.Addr,
-		DstPort:       req.Target.Port,
-		Host:          req.Target.Domain,
-		Command:       commandToConfig(req.Command),
-		Protocol:      config.ProtoTCP,
-		ProxyProtocol: config.SocksV5,
-		Method:        method,
-		User:          user,
-	}
-	if req.Command == socks.CmdUDPAssociate {
-		info.Protocol = config.ProtoUDP
-	}
-	return s.state.Load().rules.matchSocks(info)
 }
 
 // commandToConfig переводит команду SOCKS в тип конфигурации.
@@ -276,6 +257,7 @@ func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.R
 	rules := state.rules
 	deadline := connectDeadline(cfg)
 
+	charged := make(map[*config.Rule]bool)
 	var lastErr error
 	var blocked *config.Rule
 	for _, addr := range plan.addrs {
@@ -289,12 +271,16 @@ func (s *Server) handleConnect(conn net.Conn, reader *bufio.Reader, req *socks.R
 		}
 		// Пределы правила socks: число одновременных сессий и частоту их
 		// установления. Правило резервирует место на время сессии.
-		if !rules.acquire(decision.Rule) {
+		if !rules.acquireAttempt(decision.Rule, !charged[decision.Rule]) {
 			s.counters.RuleBlock()
 			s.logger.Warn("request rejected by session limit", "client", remote.String(),
 				"rule", ruleDescription(decision.Rule))
 			blocked = decision.Rule
 			continue
+		}
+
+		if decision.Rule.Throttle > 0 {
+			charged[decision.Rule] = true
 		}
 
 		// Таймаут установки соединения: правило переопределяет общий.
@@ -373,19 +359,6 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 		address = req.Target.Addr.String()
 	}
 
-	listener, err := s.listenBind(conn)
-	if err != nil {
-		s.logger.Debug("failed to listen for a bind request", "address", address, "error", err.Error())
-		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
-		return
-	}
-	defer s.closeTrackedListener(listener)
-
-	bound := tcpAddrPort(listener.Addr())
-	if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
-		return
-	}
-
 	// Предел числа одновременных сессий: при его достижении запрос
 	// отклоняется.
 	if !s.acquireSession() {
@@ -397,12 +370,25 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 	}
 	defer s.releaseSession()
 
+	listener, err := s.listenBind(conn)
+	if err != nil {
+		s.logger.Debug("failed to listen for a bind request", "address", address, "error", err.Error())
+		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
+		return
+	}
+
+	bound := tcpAddrPort(listener.Addr())
+	if err := socks.WriteReply(conn, socks.RepSuccess, bound); err != nil {
+		s.closeTrackedListener(listener)
+		return
+	}
+
 	s.counters.Session()
 	s.counters.SessionStart()
 	defer s.counters.SessionEnd()
 
 	// Подключение принимается только от стороны, указанной в запросе.
-	peer, err := s.acceptBindPhase(conn, listener, expected, info, state, rule)
+	peer, early, err := s.acceptBindPhase(conn, listener, expected, info, state, rule)
 	if err != nil {
 		s.logger.Debug("no peer connected for a bind request", "address", address, "error", err.Error())
 		_ = socks.WriteReply(conn, replyForDialError(err), netip.AddrPort{})
@@ -424,6 +410,7 @@ func (s *Server) handleBind(conn net.Conn, reader *bufio.Reader, req *socks.Requ
 	// принятому участнику: посторонний, отклонённый проверкой источника,
 	// их не получает.
 	payload := takePendingPayload(reader)
+	payload.data = append(payload.data, early...)
 	if !payload.empty() {
 		if _, err := payload.forward(peer, s.counters); err != nil {
 			s.logger.Debug("failed to send the pending payload", "client", remote.String(), "error", err.Error())

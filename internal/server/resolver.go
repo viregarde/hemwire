@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"strings"
 )
 
 // Resolver преобразует имя узла в список адресов.
@@ -76,18 +75,16 @@ var errNoAddresses = errors.New("no addresses for the host name")
 
 // resolveHost разрешает имя узла и возвращает канонические адреса.
 //
-// Имя нормализуется: регистр не имеет значения, а завершающая точка
-// отбрасывается. Пустой результат означает, что разрешить имя не удалось.
+// Имя уже проверено и канонизировано: передаём его в DNS без преобразований.
 func (s *Server) resolveHost(ctx context.Context, host string) ([]netip.Addr, error) {
-	name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if name == "" {
+	if host == "" {
 		return nil, errors.New("empty host name")
 	}
 	resolver := s.resolver
 	if resolver == nil {
 		resolver = defaultResolver()
 	}
-	addrs, err := resolver.LookupIP(ctx, name)
+	addrs, err := resolver.LookupIP(ctx, host)
 	if err != nil {
 		return nil, err
 	}

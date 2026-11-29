@@ -37,7 +37,7 @@ type udpDestination struct {
 func udpDestinationOf(request *socks.UDPRequest) udpDestination {
 	dst := netip.AddrPortFrom(request.Dst.Addr().Unmap(), request.Dst.Port())
 	if request.DstDomain != "" {
-		return udpDestination{addr: dst, domain: socks.NormalizeDomain(request.DstDomain), isDomain: true}
+		return udpDestination{addr: dst, domain: request.DstDomain, isDomain: true}
 	}
 	return udpDestination{addr: dst}
 }
