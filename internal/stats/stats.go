@@ -14,7 +14,12 @@ import (
 	"time"
 )
 
-// shard хранит счётчики одного процессора.
+// shard хранит счётчики одного сегмента.
+//
+// Размер структуры — ровно 128 байт: девять счётчиков занимают 72 байта,
+// разделитель добивает структуру до двух 64-байтных строк кэша. Каждый
+// сегмент выделяется отдельно, поэтому его начало выровнено по границе
+// строки кэша и соседние сегменты не делят строк.
 type shard struct {
 	// sessions — количество установленных сессий.
 	sessions atomic.Uint64
@@ -34,8 +39,7 @@ type shard struct {
 	ruleBlocks atomic.Uint64
 	// udpPackets — количество перенаправленных пакетов UDP.
 	udpPackets atomic.Uint64
-	// Разделитель уменьшает false sharing соседних сегментов на типичной
-	// 64-байтной строке кэша.
+	// Разделитель добивает структуру до 128 байт.
 	_ [56]byte
 }
 
@@ -65,12 +69,14 @@ type Counters struct {
 
 // Stats собирает счётчики сервера.
 type Stats struct {
-	shards []shard
+	shards []*shard
 	// mask выбирает сегмент для счётчика.
 	mask uint64
 	// since — время запуска сервера.
 	since time.Time
-	// nextCPU — счётчик для выдачи сегментов по кругу.
+	// nextCPU — счётчик для выдачи сегментов по кругу. Используется только
+	// при создании закреплённых счётчиков и для редких глобальных событий;
+	// горячие пути сессий работают со своим сегментом без него.
 	nextCPU atomic.Uint64
 }
 
@@ -86,20 +92,79 @@ func New() *Stats {
 	for size < n {
 		size *= 2
 	}
-	return &Stats{
-		shards: make([]shard, size),
+	s := &Stats{
+		shards: make([]*shard, size),
 		mask:   uint64(size - 1),
 		since:  time.Now(),
 	}
+	// Каждый сегмент — отдельная аллокация размером 128 байта: класс
+	// размеров выделяет её с выравниванием, кратным 64, поэтому сегменты
+	// не делят строк кэша ни между собой, ни с соседними объектами.
+	for i := range s.shards {
+		s.shards[i] = new(shard)
+	}
+	return s
 }
 
 // shardFor возвращает сегмент, к которому относится счётчик.
 //
-// Сегменты выдаются по кругу, благодаря чему обновления разных сессий
-// распределяются по всем сегментам.
+// Сегменты выдаются по кругу, благодаря чему новые сессии распределяются
+// по всем сегментам.
 func (s *Stats) shardFor() *shard {
 	seq := s.nextCPU.Add(1)
-	return &s.shards[seq&s.mask]
+	return s.shards[seq&s.mask]
+}
+
+// SessionCounter — счётчики, закреплённые за одной сессией.
+//
+// Закрепление убирает общий выбор сегмента из путей учёта байт и гарантирует,
+// что начало и окончание сессии изменяют один и тот же счётчик активных.
+type SessionCounter struct {
+	shard *shard
+}
+
+// NewSessionCounter выделяет сессии постоянный сегмент счётчиков.
+func (s *Stats) NewSessionCounter() *SessionCounter {
+	return &SessionCounter{shard: s.shardFor()}
+}
+
+// Session учитывает установление сессии.
+func (c *SessionCounter) Session() {
+	c.shard.sessions.Add(1)
+}
+
+// Start учитывает начало активной фазы сессии.
+func (c *SessionCounter) Start() {
+	c.shard.active.Add(1)
+}
+
+// End учитывает окончание активной фазы сессии.
+func (c *SessionCounter) End() {
+	c.shard.active.Add(-1)
+}
+
+// AddIn учитывает байты, полученные от клиентов.
+func (c *SessionCounter) AddIn(n int64) {
+	if n > 0 {
+		c.shard.bytesIn.Add(uint64(n))
+	}
+}
+
+// AddOut учитывает байты, отправленные клиентам.
+func (c *SessionCounter) AddOut(n int64) {
+	if n > 0 {
+		c.shard.bytesOut.Add(uint64(n))
+	}
+}
+
+// AuthFailure учитывает неудачную проверку учётных данных сессии.
+func (c *SessionCounter) AuthFailure() {
+	c.shard.authFailures.Add(1)
+}
+
+// RuleBlock учитывает запрос сессии, заблокированный правилом.
+func (c *SessionCounter) RuleBlock() {
+	c.shard.ruleBlocks.Add(1)
 }
 
 // UDPCounter — счётчик, закреплённый за одной UDP-ассоциацией.
@@ -181,7 +246,7 @@ func (s *Stats) SessionEnd() {
 func (s *Stats) Snapshot() Counters {
 	var c Counters
 	for i := range s.shards {
-		sh := &s.shards[i]
+		sh := s.shards[i]
 		c.Sessions += sh.sessions.Load()
 		c.SessionErrors += sh.sessionErrors.Load()
 		c.BytesIn += sh.bytesIn.Load()

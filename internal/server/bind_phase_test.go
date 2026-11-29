@@ -100,9 +100,9 @@ func TestPendingBindReleasedOnClientClose(t *testing.T) {
 	for srv.activeSessions.Load() != 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	srv.connMu.Lock()
+	srv.bindMu.Lock()
 	listeners := len(srv.bindListeners)
-	srv.connMu.Unlock()
+	srv.bindMu.Unlock()
 	if listeners != 0 || srv.activeSessions.Load() != 0 {
 		t.Fatal("disconnected BIND retained listener or session")
 	}

@@ -19,14 +19,14 @@ import (
 // Создаётся несколько сокетов, каждый с включённым SO_REUSEPORT, чтобы
 // ядро распределяло входящие соединения по доступным процессорам.
 //
-// Каждый сокет обслуживается своей горутиной, которая принимает соединения и
-// передаёт их через общий канал.
+// Каждый сокет обслуживается своей горутиной, которая принимает соединения
+// и сразу передаёт их обработчику: общий канал не сериализует приём.
 type listenerSet struct {
 	listeners []net.Listener
 	// addresses хранит адреса, для которых созданы слушатели.
 	addresses []string
-	// accepted передаёт принятые соединения.
-	accepted chan net.Conn
+	// handler обслуживает принятое соединение.
+	handler func(net.Conn)
 	// errs передаёт ошибки циклов принятия.
 	errs chan error
 	// wg отслеживает горутины принятия.
@@ -50,7 +50,7 @@ type configListen struct {
 //
 // Число сокетов равно числу процессоров, если конфигурация не задаёт
 // другое значение.
-func listen(addresses []configListen, workers int, reuseAddr bool) (*listenerSet, error) {
+func listen(addresses []configListen, workers int, reuseAddr bool, handler func(net.Conn)) (*listenerSet, error) {
 	if workers < 1 {
 		workers = runtime.GOMAXPROCS(0)
 	}
@@ -60,10 +60,10 @@ func listen(addresses []configListen, workers int, reuseAddr bool) (*listenerSet
 
 	ctx, cancel := context.WithCancel(context.Background())
 	set := &listenerSet{
-		accepted: make(chan net.Conn, len(addresses)*workers),
-		errs:     make(chan error, len(addresses)*workers),
-		ctx:      ctx,
-		cancel:   cancel,
+		handler: handler,
+		errs:    make(chan error, len(addresses)*workers),
+		ctx:     ctx,
+		cancel:  cancel,
 	}
 	for _, addr := range addresses {
 		network := "tcp"
@@ -125,12 +125,9 @@ func (l *listenerSet) acceptLoop(ln net.Listener) {
 			return
 		}
 		delay = initial
-		select {
-		case l.accepted <- conn:
-		case <-l.ctx.Done():
-			conn.Close()
-			return
-		}
+		// Обработчик вызывается прямо в горутине принятия: соединения
+		// разных слушателей не проходят через общий канал.
+		l.handler(conn)
 	}
 }
 
@@ -183,26 +180,24 @@ func (l *listenerSet) Addrs() []net.Addr {
 	return out
 }
 
-// Accept принимает соединение от любого из прослушивающих сокетов.
+// Wait ожидает отмены контекста или фатальной ошибки цикла принятия.
 //
-// Вызов блокируется, пока соединение не станет доступным или контекст не
-// будет отменён.
-func (l *listenerSet) Accept(ctx context.Context) (net.Conn, error) {
+// Соединения обслуживаются горутинами принятия, поэтому вызов не возвращает
+// соединения, а только сообщает о завершении работы набора.
+func (l *listenerSet) Wait(ctx context.Context) error {
 	select {
 	case <-l.ctx.Done():
-		return nil, net.ErrClosed
+		return net.ErrClosed
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	case err := <-l.errs:
-		return nil, err
-	case conn := <-l.accepted:
-		return conn, nil
+		return err
 	}
 }
 
 // Close закрывает все прослушивающие сокеты.
 //
-// Слушатели не удаляются из набора, чтобы параллельный вызов Accept не
+// Слушатели не удаляются из набора, чтобы параллельный вызов Wait не
 // наблюдал изменяющийся срез.
 func (l *listenerSet) Close() error {
 	l.cancel()
@@ -213,14 +208,5 @@ func (l *listenerSet) Close() error {
 		}
 	}
 	l.wg.Wait()
-	// Все производители завершены: соединения, которые Serve не успел
-	// зарегистрировать, остаются только в accepted и должны быть закрыты здесь.
-	for {
-		select {
-		case conn := <-l.accepted:
-			_ = conn.Close()
-		default:
-			return firstErr
-		}
-	}
+	return firstErr
 }

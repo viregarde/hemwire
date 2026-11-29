@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -327,6 +328,8 @@ func TestServerConnectV4a(t *testing.T) {
 //
 // Он позволяет проверять поведение сервера без обращения к внешнему DNS.
 type staticResolver struct {
+	// mu защищает calls: дедупликация допускает конкурентные вызовы.
+	mu sync.Mutex
 	// addrs — адреса, возвращаемые для любого имени.
 	addrs []netip.Addr
 	// err — ошибка, возвращаемая вместо адресов.
@@ -337,11 +340,20 @@ type staticResolver struct {
 
 // LookupIP возвращает заданные адреса.
 func (r *staticResolver) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	r.mu.Lock()
 	r.calls++
+	r.mu.Unlock()
 	if r.err != nil {
 		return nil, r.err
 	}
 	return r.addrs, nil
+}
+
+// Calls возвращает число обращений к преобразователю.
+func (r *staticResolver) Calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
 }
 
 // TestServerConnectV4aIPv6OnlyTarget проверяет, что запрос SOCKS4a с
@@ -3728,9 +3740,9 @@ func TestServerCloseWithActiveBind(t *testing.T) {
 	if secondReply[1] != byte(socks.RepSuccess) {
 		t.Fatalf("second reply code = %d, want 0", secondReply[1])
 	}
-	srv.connMu.Lock()
+	srv.bindMu.Lock()
 	pending := len(srv.bindListeners)
-	srv.connMu.Unlock()
+	srv.bindMu.Unlock()
 	if pending != 0 {
 		t.Fatal("accepted BIND listener is still registered")
 	}

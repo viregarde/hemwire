@@ -47,7 +47,7 @@ func TestUDPResolvedLimit(t *testing.T) {
 	if _, err := a.socketFor(domain("alias.test", dst.Port()), cfg); err != nil {
 		t.Fatal(err)
 	}
-	calls := resolver.calls
+	calls := resolver.Calls()
 	if _, err := a.socketFor(domain("another.test", dst.Port()), cfg); err == nil || len(a.resolved) != 2 {
 		t.Fatalf("pin limit: %v, cache %v", err, a.resolved)
 	}
@@ -56,8 +56,8 @@ func TestUDPResolvedLimit(t *testing.T) {
 			t.Fatalf("existing destination: %v", err)
 		}
 	}
-	if resolver.calls != calls {
-		t.Fatalf("extra DNS lookups: %d", resolver.calls-calls)
+	if extra := resolver.Calls() - calls; extra != 0 {
+		t.Fatalf("extra DNS lookups: %d", extra)
 	}
 }
 

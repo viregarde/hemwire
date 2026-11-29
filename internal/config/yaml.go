@@ -105,6 +105,8 @@ type rawTimeouts struct {
 	IOUDP *int `yaml:"io_udp"`
 	// TCPFinWait — время состояния FIN-WAIT-2.
 	TCPFinWait *int `yaml:"tcp_fin_wait"`
+	// TCPKeepAlive — период проверок живости клиентских соединений.
+	TCPKeepAlive *int `yaml:"tcp_keepalive"`
 }
 
 // rawUDP — параметры UDP в YAML.
@@ -316,12 +318,13 @@ var listenKeys = map[string]bool{
 
 // timeoutKeys — допустимые ключи таймаутов.
 var timeoutKeys = map[string]bool{
-	"negotiate":    true,
-	"connect":      true,
-	"io":           true,
-	"io_tcp":       true,
-	"io_udp":       true,
-	"tcp_fin_wait": true,
+	"negotiate":     true,
+	"connect":       true,
+	"io":            true,
+	"io_tcp":        true,
+	"io_udp":        true,
+	"tcp_fin_wait":  true,
+	"tcp_keepalive": true,
 }
 
 // udpKeys — допустимые ключи параметров UDP.

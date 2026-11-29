@@ -136,15 +136,23 @@ func relay(dst, src Conn, zeroCopy bool, activity *copyActivity) (int64, error) 
 	return copyBuffer(dst, src, activity)
 }
 
-// Activity — соединение, умеющее сообщать о переданных байтах.
+// Activity — соединение, умеющее сообщать о счётчиках передачи ядра.
 //
 // Передача через splice(2) выполняется внутри ядра и не проходит через
 // буферы процесса, поэтому обёртка над чтением не видит переданные данные.
 // Такие соединения сообщают о них через счётчики ядра.
 type Activity interface {
-	// Activity возвращает число байтов, переданных соединением, и признак
-	// того, что эти данные доступны.
-	Activity() (uint64, bool)
+	// Activity возвращает счётчики ядра соединения и признак того, что
+	// эти данные доступны.
+	Activity() (KernelCounters, bool)
+}
+
+// KernelCounters — счётчики передачи TCP-соединения, сообщаемые ядром.
+type KernelCounters struct {
+	// Received — байты, принятые соединением от противоположной стороны.
+	Received uint64
+	// Acked — байты, отправленные соединением и подтверждённые другой стороной.
+	Acked uint64
 }
 
 // Counter подсчитывает байты сессии.
@@ -161,8 +169,9 @@ type Counter interface {
 // назначением также закрывается, если только оно не было закрыто
 // противоположной стороной.
 //
-// Если задан таймаут, он задаёт максимальное время простоя сессии; предельное
-// время обоих соединений обновляется, пока сессия активна.
+// Если задан таймаут, сессия закрывается, когда ни одно из направлений не
+// передаёт данные дольше этого времени. Односторонняя передача считается
+// активностью только своего направления.
 //
 // Счётчик, если он задан, получает число переданных байт в обоих
 // направлениях.
@@ -178,19 +187,22 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 		zeroCopy = clientTCP && targetTCP
 	}
 
-	var activity *copyActivity
+	// Каждое направление отмечает свою активность отдельно: передача в
+	// одну сторону не должна маскировать простой противоположной.
+	var toTarget, toClient *copyActivity
 	var stopWatch chan struct{}
 	if timeout > 0 {
-		activity = newCopyActivity()
+		toTarget = newCopyActivity()
+		toClient = newCopyActivity()
 		stopWatch = make(chan struct{})
-		go watchIdle(client, target, timeout, stopWatch, activity, zeroCopy)
+		go watchIdle(client, target, timeout, stopWatch, toTarget, toClient, zeroCopy)
 		defer close(stopWatch)
 	}
 
 	done := make(chan struct{}, 2)
 
 	go func() {
-		n, err := relay(target, client, zeroCopy, activity)
+		n, err := relay(target, client, zeroCopy, toTarget)
 		result.BytesToTarget = n
 		result.ErrTarget = err
 		if counter != nil {
@@ -208,7 +220,7 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 	}()
 
 	go func() {
-		n, err := relay(client, target, zeroCopy, activity)
+		n, err := relay(client, target, zeroCopy, toClient)
 		result.BytesToClient = n
 		result.ErrClient = err
 		if counter != nil {
@@ -233,10 +245,38 @@ func Relay(client, target Conn, timeout time.Duration, counter Counter) Result {
 	return result
 }
 
+// directionWatch хранит отметку последнего изменения активности одного
+// направления передачи.
+type directionWatch struct {
+	// last — последнее наблюденное значение счётчика направления.
+	last uint64
+	// lastChange — время последнего изменения счётчика.
+	lastChange time.Time
+	// known — счётчик наблюдался хотя бы один раз.
+	known bool
+}
+
+// observe обновляет отметку направления и сообщает, простаивает ли оно
+// не меньше заданного времени.
+func (d *directionWatch) observe(current uint64, now time.Time, timeout time.Duration) bool {
+	if !d.known || current != d.last {
+		d.known = true
+		d.last = current
+		d.lastChange = now
+		return false
+	}
+	return now.Sub(d.lastChange) >= timeout
+}
+
 // watchIdle закрывает соединения сессии, если данные не передаются дольше
-// заданного времени. Для splice используются счётчики ядра, а для copy-пути —
-// отметки фактических чтений. Один ticker обслуживает оба направления.
-func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{}, activity *copyActivity, zeroCopy bool) {
+// заданного времени ни в одном из направлений. Для splice используются
+// счётчики ядра, а для copy-пути — отметки фактических чтений. Один ticker
+// обслуживает оба направления.
+//
+// Активность направления — это принятые байты источника плюс подтверждённые
+// байты приёмника: односторонняя передача продлевает только своё направление,
+// а сессия закрывается, когда простаивают оба.
+func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{}, toTarget, toClient *copyActivity, zeroCopy bool) {
 	interval := timeout / 4
 	if interval < 250*time.Millisecond {
 		interval = 250 * time.Millisecond
@@ -244,39 +284,28 @@ func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{},
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	var last uint64
-	known := false
-	lastChange := time.Now()
+	var dirTarget, dirClient directionWatch
 
 	for {
 		select {
 		case <-stop:
 			return
 		case now := <-ticker.C:
-			var current uint64
+			var currentTarget, currentClient uint64
 			if zeroCopy {
-				value, ok := sessionActivity(client, target)
+				ct, cc, ok := directionActivity(client, target)
 				if ok {
-					current = value
+					currentTarget, currentClient = ct, cc
 				} else {
 					// Сбой TCP_INFO не должен пожизненно продлевать сессию.
-					current = last
+					currentTarget, currentClient = dirTarget.last, dirClient.last
 				}
 			} else {
-				current = activity.value()
+				currentTarget, currentClient = toTarget.value(), toClient.value()
 			}
-			if !known {
-				known = true
-				last = current
-				lastChange = now
-				continue
-			}
-			if current != last {
-				last = current
-				lastChange = now
-				continue
-			}
-			if now.Sub(lastChange) >= timeout {
+			idleTarget := dirTarget.observe(currentTarget, now, timeout)
+			idleClient := dirClient.observe(currentClient, now, timeout)
+			if idleTarget && idleClient {
 				// Close разблокирует как splice, так и обычное чтение.
 				_ = client.Close()
 				_ = target.Close()
@@ -286,22 +315,27 @@ func watchIdle(client, target Conn, timeout time.Duration, stop <-chan struct{},
 	}
 }
 
-// sessionActivity возвращает суммарное число переданных байтов сессии.
-// Возвращает false, если счётчик недоступен хотя бы у одного соединения.
-func sessionActivity(conns ...Conn) (uint64, bool) {
-	var total uint64
-	for _, conn := range conns {
-		a, ok := conn.(Activity)
-		if !ok {
-			return 0, false
-		}
-		value, ok := a.Activity()
-		if !ok {
-			return 0, false
-		}
-		total += value
+// directionActivity возвращает счётчики активности обоих направлений:
+// клиент→назначение и назначение→клиент. Возвращает false, если счётчики
+// недоступны хотя бы у одного соединения.
+func directionActivity(client, target Conn) (toTarget, toClient uint64, ok bool) {
+	ca, ok := client.(Activity)
+	if !ok {
+		return 0, 0, false
 	}
-	return total, true
+	ta, ok := target.(Activity)
+	if !ok {
+		return 0, 0, false
+	}
+	cc, ok := ca.Activity()
+	if !ok {
+		return 0, 0, false
+	}
+	tc, ok := ta.Activity()
+	if !ok {
+		return 0, 0, false
+	}
+	return cc.Received + tc.Acked, tc.Received + cc.Acked, true
 }
 
 // ErrClosed возвращается, когда соединение закрыто.

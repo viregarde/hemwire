@@ -479,6 +479,113 @@ func TestRelayCopyIdleTimeout(t *testing.T) {
 	}
 }
 
+// TestRelayOneWayTrafficKeepsSession проверяет, что непрерывная передача
+// только в одном направлении удерживает сессию: активное направление не
+// считается простаивающим.
+func TestRelayOneWayTrafficKeepsSession(t *testing.T) {
+	addr, stop := startServer(t, func(c net.Conn) {
+		// Передача только клиенту в течение трёх секунд; клиент молчит.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			c.Write([]byte("data"))
+			time.Sleep(50 * time.Millisecond)
+		}
+		c.Close()
+	})
+	defer stop()
+
+	client, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	// Клиент только читает: обратное направление простаивает всё время.
+	sinkDone := make(chan struct{})
+	go func() {
+		io.Copy(io.Discard, client)
+		close(sinkDone)
+	}()
+
+	// Второй конец перенаправления — молчащий сервер записи.
+	targetAddr, stopTarget := startServer(t, func(c net.Conn) {
+		io.Copy(io.Discard, c)
+	})
+	defer stopTarget()
+	target, err := net.Dial("tcp", targetAddr)
+	if err != nil {
+		t.Fatalf("Dial target: %v", err)
+	}
+	defer target.Close()
+
+	start := time.Now()
+	Relay(Wrap(client), Wrap(target), time.Second, nil)
+	elapsed := time.Since(start)
+	<-sinkDone
+
+	if elapsed < 2*time.Second {
+		t.Errorf("the session lasted %v, want about 3s: one-way traffic must keep it alive", elapsed)
+	}
+}
+
+// TestRelayBothDirectionsIdleClosed проверяет, что сессия закрывается,
+// когда оба направления простаивают, даже если ранее передача была активной.
+func TestRelayBothDirectionsIdleClosed(t *testing.T) {
+	addr, stop := startServer(t, func(c net.Conn) {
+		// Короткий обмен, затем молчание с обеих сторон.
+		c.Write([]byte("hello"))
+		io.Copy(io.Discard, c)
+	})
+	defer stop()
+
+	client, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	target, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial target: %v", err)
+	}
+	defer target.Close()
+
+	client.SetDeadline(time.Now().Add(10 * time.Second))
+	target.SetDeadline(time.Now().Add(10 * time.Second))
+
+	start := time.Now()
+	Relay(Wrap(client), Wrap(target), time.Second, nil)
+	elapsed := time.Since(start)
+
+	if elapsed > 5*time.Second {
+		t.Errorf("the session lasted %v, want about 1s of idle", elapsed)
+	}
+}
+
+// TestDirectionWatchTracksDirectionsIndependently проверяет отметки простоя
+// направлений: активность одного не сбрасывает таймер другого.
+func TestDirectionWatchTracksDirectionsIndependently(t *testing.T) {
+	var a, b directionWatch
+	start := time.Now()
+	timeout := time.Second
+
+	if a.observe(1, start, timeout) || b.observe(1, start, timeout) {
+		t.Fatal("first observation must not report idle")
+	}
+	// Направление a активно, b молчит.
+	if a.observe(2, start.Add(2*time.Second), timeout) {
+		t.Fatal("active direction reported idle")
+	}
+	if !b.observe(1, start.Add(2*time.Second), timeout) {
+		t.Fatal("silent direction must report idle")
+	}
+	// Активность b не воскрешает простой a, если a снова молчит.
+	if !a.observe(2, start.Add(4*time.Second), timeout) {
+		t.Fatal("direction a must stay idle")
+	}
+	if b.observe(3, start.Add(4*time.Second), timeout) {
+		t.Fatal("active direction b reported idle")
+	}
+}
+
 // readErrorConn возвращает заданную не-EOF ошибку из первого чтения.
 type readErrorConn struct {
 	net.Conn

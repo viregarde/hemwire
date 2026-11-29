@@ -22,6 +22,9 @@ import (
 	"hemwire/internal/stats"
 )
 
+// sessionCounter — закреплённые счётчики одной сессии.
+type sessionCounter = stats.SessionCounter
+
 // runtimeConfig — одно неизменяемое поколение рабочей конфигурации.
 // Все объекты публикуются одним указателем, чтобы одно согласование не
 // комбинировало правила и учётные данные разных версий.
@@ -54,12 +57,13 @@ type Server struct {
 	// wg отслеживает работающие handlers клиентских соединений.
 	wg sync.WaitGroup
 
-	// connMu защищает список соединений.
-	connMu sync.Mutex
-	// conns — соединения активных сессий: клиентские и соединения с
-	// назначениями. При остановке сервера они закрываются, чтобы сессии
-	// завершились, а не ждали бесконечно.
-	conns map[net.Conn]struct{}
+	// connShards — сегментированный реестр соединений активных сессий:
+	// клиентских и соединений с назначениями. Сегменты убирают общий
+	// мьютекс с пути приёма соединений. При остановке сервера соединения
+	// закрываются, чтобы сессии завершились, а не ждали бесконечно.
+	connShards [connShardCount]connShard
+	// bindMu защищает слушатели ожидающих участников BIND.
+	bindMu sync.Mutex
 	// bindListeners — слушатели ожидающих участников BIND.
 	bindListeners map[net.Listener]struct{}
 
@@ -82,6 +86,8 @@ type Server struct {
 	// resolver преобразует имена узлов в адреса. Поле позволяет подменять
 	// преобразователь в тестах, не меняя глобальное состояние.
 	resolver Resolver
+	// resolveGroup дедуплицирует одновременные разрешения одного имени.
+	resolveGroup resolveGroup
 
 	// closed сообщает, был ли сервер закрыт.
 	closed atomic.Bool
@@ -89,6 +95,28 @@ type Server struct {
 	closeDone chan struct{}
 	// closeErr публикуется закрытием closeDone.
 	closeErr error
+}
+
+// connShardCount — число сегментов реестра соединений. Степень двойки
+// позволяет выбирать сегмент маской.
+const connShardCount = 64
+
+// connShard — один сегмент реестра соединений.
+type connShard struct {
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+	// Разделитель исключает false sharing соседних сегментов.
+	_ [32]byte
+}
+
+// shardForConn выбирает сегмент соединения по его удалённому адресу.
+// Порт клиента даёт достаточное рассеивание без аллокаций.
+func (s *Server) shardForConn(conn net.Conn) *connShard {
+	var key uint16
+	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		key = uint16(addr.Port)
+	}
+	return &s.connShards[key&(connShardCount-1)]
 }
 
 // Options — параметры сервера.
@@ -121,10 +149,12 @@ func New(opts Options) (*Server, error) {
 	srv := &Server{
 		logger:        logger,
 		counters:      stats.New(),
-		conns:         make(map[net.Conn]struct{}),
 		bindListeners: make(map[net.Listener]struct{}),
 		resolver:      opts.Resolver,
 		closeDone:     make(chan struct{}),
+	}
+	for i := range srv.connShards {
+		srv.connShards[i].conns = make(map[net.Conn]struct{})
 	}
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
 
@@ -133,7 +163,7 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 
-	listeners, err := listen(configListenFrom(opts.Config), opts.Workers, opts.Config.ReuseAddr)
+	listeners, err := listen(configListenFrom(opts.Config), opts.Workers, opts.Config.ReuseAddr, srv.accept)
 	if err != nil {
 		srv.cancel()
 		return nil, err
@@ -199,8 +229,9 @@ func (s *Server) Logger() *logging.Logger {
 	return s.logger
 }
 
-// Serve принимает соединения, пока контекст не отменён или сервер не
-// закрыт.
+// Serve ожидает завершения работы сервера: контекста, остановки или
+// фатальной ошибки цикла принятия. Соединения обслуживаются горутинами
+// прослушивающих сокетов.
 func (s *Server) Serve(ctx context.Context) error {
 	if len(s.listeners.listeners) == 0 {
 		// Сервер создан без прослушивающих сокетов; вызывающий код должен
@@ -208,23 +239,18 @@ func (s *Server) Serve(ctx context.Context) error {
 		return errors.New("no listening sockets")
 	}
 
-	for {
-		conn, err := s.listeners.Accept(ctx)
-		if err != nil {
-			if ctx.Err() != nil || s.closed.Load() {
-				return nil
-			}
-			return err
-		}
-
-		s.counters.Connection()
-		if !s.startHandler(conn) {
-			if s.closed.Load() {
-				return nil
-			}
-			continue
-		}
+	err := s.listeners.Wait(ctx)
+	if ctx.Err() != nil || s.closed.Load() {
+		return nil
 	}
+	return err
+}
+
+// accept учитывает принятое соединение и запускает его обработчик.
+// Вызывается горутинами прослушивающих сокетов.
+func (s *Server) accept(conn net.Conn) {
+	s.counters.Connection()
+	s.startHandler(conn)
 }
 
 // Close останавливает сервер и ждёт завершения сессий.
@@ -247,45 +273,54 @@ func (s *Server) Close() error {
 }
 
 // closeResources закрывает все зарегистрированные соединения и слушатели BIND.
-// После установки closed новые ресурсы не регистрируются, поэтому снимок полон.
+// Закрытие выполняется под мьютексом сегмента: регистрация проверяет closed
+// под тем же мьютексом, поэтому после начала закрытия сегмента новое
+// соединение в него не попадёт и не переживёт остановку.
 func (s *Server) closeResources() {
-	s.connMu.Lock()
-	conns := make([]net.Conn, 0, len(s.conns))
-	for conn := range s.conns {
-		conns = append(conns, conn)
+	for i := range s.connShards {
+		sh := &s.connShards[i]
+		sh.mu.Lock()
+		for conn := range sh.conns {
+			_ = conn.Close()
+			delete(sh.conns, conn)
+		}
+		sh.mu.Unlock()
 	}
+
+	s.bindMu.Lock()
 	listeners := make([]net.Listener, 0, len(s.bindListeners))
 	for listener := range s.bindListeners {
 		listeners = append(listeners, listener)
 	}
-	s.connMu.Unlock()
-
-	for _, conn := range conns {
-		_ = conn.Close()
-	}
+	s.bindMu.Unlock()
 	for _, listener := range listeners {
 		_ = listener.Close()
 	}
 }
 
 // startHandler регистрирует соединение и запускает его обработчик.
-// Add выполняется под тем же mutex, который проверяет closed: после начала
-// закрытия новый Add не может конкурировать с финальным Wait.
+// Add выполняется под тем же mutex сегмента, который проверяет closed:
+// после начала закрытия новый Add не может конкурировать с финальным Wait.
 func (s *Server) startHandler(conn net.Conn) bool {
-	s.connMu.Lock()
 	if s.closed.Load() {
-		s.connMu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	sh := s.shardForConn(conn)
+	sh.mu.Lock()
+	if s.closed.Load() {
+		sh.mu.Unlock()
 		_ = conn.Close()
 		return false
 	}
 	if !s.acquireConnection() {
-		s.connMu.Unlock()
+		sh.mu.Unlock()
 		_ = conn.Close()
 		return false
 	}
-	s.conns[conn] = struct{}{}
+	sh.conns[conn] = struct{}{}
 	s.wg.Add(1)
-	s.connMu.Unlock()
+	sh.mu.Unlock()
 
 	go func() {
 		defer s.wg.Done()
@@ -299,22 +334,24 @@ func (s *Server) startHandler(conn net.Conn) bool {
 // trackConn добавляет соединение в список активных сессий.
 // Возвращает false и закрывает соединение, если сервер уже остановлен.
 func (s *Server) trackConn(conn net.Conn) bool {
-	s.connMu.Lock()
+	sh := s.shardForConn(conn)
+	sh.mu.Lock()
 	if s.closed.Load() {
-		s.connMu.Unlock()
+		sh.mu.Unlock()
 		_ = conn.Close()
 		return false
 	}
-	s.conns[conn] = struct{}{}
-	s.connMu.Unlock()
+	sh.conns[conn] = struct{}{}
+	sh.mu.Unlock()
 	return true
 }
 
 // untrackConn убирает соединение из списка активных сессий.
 func (s *Server) untrackConn(conn net.Conn) {
-	s.connMu.Lock()
-	delete(s.conns, conn)
-	s.connMu.Unlock()
+	sh := s.shardForConn(conn)
+	sh.mu.Lock()
+	delete(sh.conns, conn)
+	sh.mu.Unlock()
 }
 
 // closeTracked закрывает соединение и убирает его из списка активных
@@ -326,22 +363,22 @@ func (s *Server) closeTracked(conn net.Conn) {
 
 // trackBindListener регистрирует слушатель ожидающего BIND.
 func (s *Server) trackBindListener(listener net.Listener) bool {
-	s.connMu.Lock()
+	s.bindMu.Lock()
 	if s.closed.Load() {
-		s.connMu.Unlock()
+		s.bindMu.Unlock()
 		_ = listener.Close()
 		return false
 	}
 	s.bindListeners[listener] = struct{}{}
-	s.connMu.Unlock()
+	s.bindMu.Unlock()
 	return true
 }
 
 // closeTrackedListener закрывает и удаляет слушатель BIND.
 func (s *Server) closeTrackedListener(listener net.Listener) {
-	s.connMu.Lock()
+	s.bindMu.Lock()
 	delete(s.bindListeners, listener)
-	s.connMu.Unlock()
+	s.bindMu.Unlock()
 	_ = listener.Close()
 }
 
@@ -354,6 +391,10 @@ func (s *Server) handle(conn net.Conn) {
 
 	// Время состояния FIN-WAIT-2 задаётся для всех соединений сессии.
 	applyTCPFinWait(conn, cfg)
+	// Проверки живости обнаруживают мёртвых клиентов, не закрывших
+	// соединение: при отключённом таймауте простоя такая сессия иначе
+	// занимала бы место бесконечно.
+	applyTCPKeepAlive(conn, cfg)
 	remote, _ := netip.AddrFromSlice(conn.RemoteAddr().(*net.TCPAddr).IP)
 	remote = remote.Unmap()
 	local := tcpAddrPort(conn.LocalAddr())
@@ -364,15 +405,20 @@ func (s *Server) handle(conn net.Conn) {
 	// правилам, и освобождать место нужно в них же.
 	rules := state.rules
 
+	// Счётчики сессии закрепляются за одним сегментом: начало и окончание
+	// сессии изменяют один счётчик активных, а учёт байт не выбирает
+	// сегмент заново.
+	sc := s.counters.NewSessionCounter()
+
 	// Клиентские правила решают, может ли клиент общаться с сервером.
 	decision := rules.matchClient(remote, remotePort, local)
 	if !decision.Allowed {
-		s.counters.RuleBlock()
+		sc.RuleBlock()
 		s.logger.Warn("client blocked", "client", remote.String(), "rule", ruleDescription(decision.Rule))
 		return
 	}
 	if !rules.acquire(decision.Rule) {
-		s.counters.RuleBlock()
+		sc.RuleBlock()
 		s.logger.Warn("client rejected by session limit", "client", remote.String(),
 			"rule", ruleDescription(decision.Rule))
 		return
@@ -395,9 +441,9 @@ func (s *Server) handle(conn net.Conn) {
 
 	switch version {
 	case socks.Version5:
-		s.handleV5(conn, reader, remote, remotePort, state)
+		s.handleV5(conn, reader, remote, remotePort, state, sc)
 	case socks.Version4:
-		s.handleV4(conn, reader, remote, remotePort, state)
+		s.handleV4(conn, reader, remote, remotePort, state, sc)
 	default:
 		s.logger.Debug("unknown protocol version", "client", remote.String(), "version", version)
 	}

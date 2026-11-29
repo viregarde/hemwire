@@ -216,6 +216,9 @@ func (r rawTimeouts) apply(t *Timeout) {
 	if r.TCPFinWait != nil {
 		t.TCPFinWait = *r.TCPFinWait
 	}
+	if r.TCPKeepAlive != nil {
+		t.TCPKeepAlive = *r.TCPKeepAlive
+	}
 }
 
 // compileRules превращает правила из представления файла в правила

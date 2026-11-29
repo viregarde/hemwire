@@ -7,29 +7,30 @@ import (
 // kernelActivitySupported сообщает, доступен ли системный счётчик активности.
 const kernelActivitySupported = true
 
-// Activity возвращает число переданных байтов соединения.
+// Activity возвращает счётчики передачи соединения.
 //
 // Счётчики берутся из ядра: при передаче через splice(2) данные не проходят
 // через буферы процесса, поэтому иначе заметить передачу невозможно.
 //
 // Возвращает false, если счётчики недоступны.
-func (w *wrapTCPConn) Activity() (uint64, bool) {
+func (w *wrapTCPConn) Activity() (KernelCounters, bool) {
 	raw, err := w.TCPConn.SyscallConn()
 	if err != nil {
-		return 0, false
+		return KernelCounters{}, false
 	}
-	var total uint64
+	var counters KernelCounters
 	var known bool
 	_ = raw.Control(func(fd uintptr) {
 		info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
 		if err != nil {
 			return
 		}
-		total = info.Bytes_acked + info.Bytes_received
+		counters.Received = info.Bytes_received
+		counters.Acked = info.Bytes_acked
 		known = true
 	})
 	if !known {
-		return 0, false
+		return KernelCounters{}, false
 	}
-	return total, true
+	return counters, true
 }

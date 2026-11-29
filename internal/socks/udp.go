@@ -114,35 +114,48 @@ func ParseUDPRequest(buf []byte) (*UDPRequest, error) {
 	return req, nil
 }
 
+// UDPHeaderLen возвращает размер заголовка UDP-запроса для адреса
+// назначения. Полезная нагрузка ответа располагается сразу за заголовком.
+func UDPHeaderLen(dst netip.AddrPort) int {
+	if dst.Addr().Unmap().Is6() {
+		return 22
+	}
+	return 10
+}
+
+// PutUDPHeader записывает заголовок UDP-запроса в начало buf и возвращает
+// его размер. Буфер должен вмещать заголовок; полезная нагрузка вызывающего
+// кода располагается сразу за ним, без копирования.
+func PutUDPHeader(buf []byte, dst netip.AddrPort) int {
+	// Адрес приводится к каноническому виду: IPv4-mapped адрес IPv6
+	// сообщается клиенту как обычный IPv4-адрес.
+	addr := dst.Addr().Unmap()
+	buf[0], buf[1], buf[2] = 0, 0, UDPFrag
+	if addr.Is6() {
+		buf[3] = byte(AtypIPv6)
+		v6 := addr.As16()
+		copy(buf[4:20], v6[:])
+		binary.BigEndian.PutUint16(buf[20:22], dst.Port())
+		return 22
+	}
+	buf[3] = byte(AtypIPv4)
+	if addr.Is4() {
+		v4 := addr.As4()
+		copy(buf[4:8], v4[:])
+	} else {
+		clear(buf[4:8])
+	}
+	binary.BigEndian.PutUint16(buf[8:10], dst.Port())
+	return 10
+}
+
 // BuildUDPRequest строит заголовок запроса UDP с последующей полезной
 // нагрузкой.
 //
 // Возвращаемый срез выделяется заново.
 func BuildUDPRequest(dst netip.AddrPort, payload []byte) []byte {
-	// Адрес приводится к каноническому виду: IPv4-mapped адрес IPv6
-	// сообщается клиенту как обычный IPv4-адрес.
-	addr := dst.Addr().Unmap()
-	switch {
-	case addr.Is4():
-		header := make([]byte, 10)
-		v4 := addr.As4()
-		copy(header[4:8], v4[:])
-		binary.BigEndian.PutUint16(header[8:10], dst.Port())
-		header[2] = UDPFrag
-		header[3] = byte(AtypIPv4)
-		return append(header, payload...)
-	case addr.Is6():
-		header := make([]byte, 22)
-		v6 := addr.As16()
-		copy(header[4:20], v6[:])
-		binary.BigEndian.PutUint16(header[20:22], dst.Port())
-		header[2] = UDPFrag
-		header[3] = byte(AtypIPv6)
-		return append(header, payload...)
-	default:
-		header := make([]byte, 10)
-		header[2] = UDPFrag
-		header[3] = byte(AtypIPv4)
-		return append(header, payload...)
-	}
+	size := UDPHeaderLen(dst)
+	buf := make([]byte, size, size+len(payload))
+	PutUDPHeader(buf, dst)
+	return append(buf, payload...)
 }

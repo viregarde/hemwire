@@ -87,10 +87,13 @@ func (m *udpManager) create(conn net.Conn, remote netip.Addr, remotePort uint16,
 		done:       make(chan struct{}),
 		sockets:    make(map[netip.AddrPort]*udpSocket),
 		resolved:   make(map[udpDestination]netip.AddrPort),
-		// Ассоциация считается активной с момента создания: время
-		// простоя отсчитывается от последнего обмена.
-		lastActivity: time.Now(),
+		resolving:  make(map[udpDestination]struct{}),
 	}
+	// Ассоциация считается активной с момента создания: время простоя
+	// отсчитывается от последнего обмена.
+	assoc.lastActivity.Store(time.Now().UnixNano())
+	initialAddr := assoc.clientAddr
+	assoc.replyAddr.Store(&initialAddr)
 
 	m.mu.Lock()
 	if m.closed {
@@ -136,8 +139,9 @@ type udpSocket struct {
 	closeOnce sync.Once
 	// dst — назначение, к которому подключён сокет.
 	dst netip.AddrPort
-	// last — время последнего использования сокета.
-	last time.Time
+	// last — время последнего использования сокета в наносекундах Unix.
+	// Атомарная отметка обновляется без блокировки на пути каждого пакета.
+	last atomic.Int64
 }
 
 // udpAssociation — UDP-ассоциация клиента.
@@ -158,6 +162,12 @@ type udpAssociation struct {
 	// srcAddr — источник пакетов, зафиксированный по первому пакету.
 	// Нулевой адрес означает, что источник ещё не определён.
 	srcAddr netip.AddrPort
+	// replyAddr — адрес клиента для ответов, публикуемый после фиксации
+	// источника. Циклы чтения ответов читают его без блокировки.
+	replyAddr atomic.Pointer[netip.AddrPort]
+	// sourceWarned отмечает, что предупреждение о чужом источнике уже
+	// записано: повторные отказы не пишут журнал на уровне Warn.
+	sourceWarned atomic.Bool
 	// frag — сборщик фрагментированных датаграмм.
 	frag *udpReassembler
 	// resolved принадлежит единственному циклу чтения клиентских пакетов.
@@ -181,11 +191,16 @@ type udpAssociation struct {
 	mu sync.Mutex
 	// sockets хранит сокеты назначений.
 	sockets map[netip.AddrPort]*udpSocket
-	// lastActivity — время последней допустимой активности ассоциации.
+	// resolving хранит выполняющиеся разрешения доменов ассоциации.
+	// Разрешение идёт в отдельной горутине и не задерживает чтение пакетов.
+	resolving map[udpDestination]struct{}
+	// lastActivity — время последней допустимой активности ассоциации
+	// в наносекундах Unix. Атомарная отметка не требует блокировки на
+	// пути каждого пакета.
 	//
 	// Простой определяется по UDP-трафику, а не по дедлайну чтения
 	// управляющего соединения: обмен пакетами не должен прерываться.
-	lastActivity time.Time
+	lastActivity atomic.Int64
 
 	closed bool
 	done   chan struct{}
@@ -196,16 +211,12 @@ type udpAssociation struct {
 // Функция вызывается только для разрешённого трафика: посторонние,
 // повреждённые и запрещённые пакеты не должны продлевать сессию.
 func (a *udpAssociation) touch() {
-	a.mu.Lock()
-	a.lastActivity = time.Now()
-	a.mu.Unlock()
+	a.lastActivity.Store(time.Now().UnixNano())
 }
 
 // activitySince возвращает время последней допустимой активности.
 func (a *udpAssociation) activitySince() time.Time {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.lastActivity
+	return time.Unix(0, a.lastActivity.Load())
 }
 
 // clientEndpoint возвращает адрес, в который клиент должен отправлять
@@ -259,17 +270,52 @@ func (a *udpAssociation) allowsSource(from netip.AddrPort) bool {
 }
 
 // setSource фиксирует источник пакетов и адрес для ответов.
+//
+// Источник фиксируется один раз: повторные пакеты того же источника не
+// захватывают блокировку и не публикуют адрес заново.
 func (a *udpAssociation) setSource(addr netip.AddrPort) {
+	if current := a.replyAddr.Load(); current != nil && *current == addr {
+		return
+	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.srcAddr = addr
-	a.clientAddr = addr
+	if a.srcAddr != addr {
+		a.srcAddr = addr
+		a.clientAddr = addr
+		published := addr
+		a.replyAddr.Store(&published)
+	}
+	a.mu.Unlock()
+}
+
+// responseAddr возвращает адрес клиента для ответов без блокировки.
+func (a *udpAssociation) responseAddr() netip.AddrPort {
+	if addr := a.replyAddr.Load(); addr != nil {
+		return *addr
+	}
+	return a.clientAddress()
 }
 
 // rejectSource записывает отказ в приёме пакета с чужого источника.
+//
+// Предупреждение записывается один раз на ассоциацию: посторонний хост не
+// должен флудом чужих пакетов заставлять сервер синхронно писать журнал.
+// Повторные отказы учитываются счётчиком и видны на уровне отладки.
 func (a *udpAssociation) rejectSource(from, expected netip.AddrPort) {
-	a.manager.server.logger.Warn("udp source mismatch",
-		"client", a.clientAddress().Addr().String(),
+	if a.counter != nil {
+		a.counter.RuleBlock()
+	}
+	logger := a.manager.server.logger
+	if !a.sourceWarned.CompareAndSwap(false, true) {
+		if logger.Enabled(logging.LevelDebug) {
+			logger.Debug("udp source mismatch",
+				"client", a.responseAddr().Addr().String(),
+				"from", from.String(),
+				"expected", expected.String())
+		}
+		return
+	}
+	logger.Warn("udp source mismatch",
+		"client", a.responseAddr().Addr().String(),
 		"from", from.String(),
 		"expected", expected.String())
 }
@@ -329,11 +375,16 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 			continue
 		}
 
-		socket, err := a.socketFor(destination, cfg)
+		socket, err := a.socketForRead(destination, cfg)
 		if err != nil {
 			if a.manager.server.logger.Enabled(logging.LevelDebug) {
 				a.manager.server.logger.Debug("failed to create the udp socket", "error", err.Error())
 			}
+			continue
+		}
+		if socket == nil {
+			// Домен ещё разрешается в отдельной горутине. Пакеты к нему
+			// отбрасываются, а пакеты остальных назначений не задерживаются.
 			continue
 		}
 
@@ -354,19 +405,85 @@ func (a *udpAssociation) readFromClient(remote netip.Addr, remotePort uint16, cf
 	}
 }
 
+// udpMaxResolving — предел одновременных фоновых разрешений одной
+// ассоциации. Он защищает от флуда пакетами с новыми доменами.
+const udpMaxResolving = 8
+
+// socketForRead возвращает сокет назначения для цикла чтения пакетов.
+//
+// Новое доменное назначение разрешается в отдельной горутине: единственный
+// цикл чтения не должен ждать DNS, иначе пакеты ко всем остальным назначениям
+// ассоциации задерживаются и теряются. Пока имя не разрешено, возвращается
+// nil без ошибки, и пакет отбрасывается — UDP допускает потерю, клиент
+// повторит отправку.
+//
+// Вызывается только из единственного цикла чтения клиентских пакетов.
+func (a *udpAssociation) socketForRead(destination udpDestination, cfg *config.Config) (*udpSocket, error) {
+	if !destination.isDomain {
+		return a.socketForCandidates(destination, []netip.Addr{destination.addr.Addr()}, cfg)
+	}
+	a.mu.Lock()
+	pinned, ok := a.resolved[destination]
+	count := len(a.resolved)
+	_, busy := a.resolving[destination]
+	start := !ok && !busy && len(a.resolving) < udpMaxResolving &&
+		(cfg.UDPMaxResolved <= 0 || count < cfg.UDPMaxResolved)
+	if start {
+		a.resolving[destination] = struct{}{}
+	}
+	a.mu.Unlock()
+
+	if ok {
+		return a.socketForCandidates(destination, []netip.Addr{pinned.Addr()}, cfg)
+	}
+	if cfg.UDPMaxResolved > 0 && count >= cfg.UDPMaxResolved {
+		return nil, errUDPResolvedLimit
+	}
+	if start {
+		go a.resolveDestination(destination, cfg)
+	}
+	return nil, nil
+}
+
+// resolveDestination разрешает домен и создаёт сокет назначения, не задерживая
+// чтение пакетов. Правила оцениваются по снимку, действующему на момент
+// завершения разрешения, как и для остальных пакетов.
+func (a *udpAssociation) resolveDestination(destination udpDestination, cfg *config.Config) {
+	server := a.manager.server
+	ctx, cancel := server.resolveContext(cfg)
+	ips, err := server.resolveHost(ctx, destination.domain)
+	cancel()
+	if err == nil {
+		_, err = a.socketForCandidates(destination, orderAddrs(ips), cfg)
+	}
+
+	a.mu.Lock()
+	delete(a.resolving, destination)
+	closed := a.closed
+	a.mu.Unlock()
+
+	if err != nil && !closed && server.logger.Enabled(logging.LevelDebug) {
+		server.logger.Debug("failed to resolve the udp destination", "domain", destination.domain, "error", err.Error())
+	}
+}
+
 // socketFor выбирает разрешённый адрес до закрепления имени. При повторном
 // запросе адрес не меняется, но проверяется текущим снимком правил.
+// Разрешение имени выполняется синхронно; цикл чтения пакетов использует
+// socketForRead, чтобы не ждать DNS.
 func (a *udpAssociation) socketFor(destination udpDestination, cfg *config.Config) (*udpSocket, error) {
 	server := a.manager.server
-	rules := server.state.Load().rules
 	var candidates []netip.Addr
-	port := destination.addr.Port()
+	a.mu.Lock()
+	pinned, hasPinned := a.resolved[destination]
+	count := len(a.resolved)
+	a.mu.Unlock()
 	if !destination.isDomain {
 		candidates = []netip.Addr{destination.addr.Addr()}
-	} else if pinned, ok := a.resolved[destination]; ok {
+	} else if hasPinned {
 		candidates = []netip.Addr{pinned.Addr()}
 	} else {
-		if cfg.UDPMaxResolved > 0 && len(a.resolved) >= cfg.UDPMaxResolved {
+		if cfg.UDPMaxResolved > 0 && count >= cfg.UDPMaxResolved {
 			return nil, errUDPResolvedLimit
 		}
 		ctx, cancel := server.resolveContext(cfg)
@@ -377,6 +494,16 @@ func (a *udpAssociation) socketFor(destination udpDestination, cfg *config.Confi
 		}
 		candidates = orderAddrs(ips)
 	}
+	return a.socketForCandidates(destination, candidates, cfg)
+}
+
+// socketForCandidates проверяет адреса правилами и создаёт сокет первого
+// разрешённого назначения. Закрепление домена защищено мьютексом: фоновое
+// разрешение пишет его из отдельной горутины.
+func (a *udpAssociation) socketForCandidates(destination udpDestination, candidates []netip.Addr, cfg *config.Config) (*udpSocket, error) {
+	server := a.manager.server
+	rules := server.state.Load().rules
+	port := destination.addr.Port()
 	client := a.clientAddress()
 	info := requestInfo{Src: client.Addr().Unmap(), SrcPort: client.Port(), DstPort: port, Host: destination.domain,
 		Command: config.CmdUDPReply, Protocol: config.ProtoUDP, ProxyProtocol: config.SocksV5, Method: a.method, User: a.user}
@@ -389,7 +516,11 @@ func (a *udpAssociation) socketFor(destination udpDestination, cfg *config.Confi
 	dst := netip.AddrPortFrom(d.address, port)
 	socket, err := a.destinationSocket(dst, cfg)
 	if err == nil && destination.isDomain {
-		a.resolved[destination] = dst
+		a.mu.Lock()
+		if !a.closed && (cfg.UDPMaxResolved <= 0 || len(a.resolved) < cfg.UDPMaxResolved) {
+			a.resolved[destination] = dst
+		}
+		a.mu.Unlock()
 	}
 	return socket, err
 }
@@ -401,7 +532,7 @@ func (a *udpAssociation) destinationSocket(dst netip.AddrPort, cfg *config.Confi
 		return nil, errors.New("the association is closed")
 	}
 	if existing, ok := a.sockets[dst]; ok {
-		existing.last = time.Now()
+		existing.last.Store(time.Now().UnixNano())
 		a.mu.Unlock()
 		return existing, nil
 	}
@@ -441,7 +572,8 @@ func (a *udpAssociation) destinationSocket(dst netip.AddrPort, cfg *config.Confi
 		a.manager.releaseSocket()
 		return nil, err
 	}
-	socket := &udpSocket{conn: conn, dst: dst, last: time.Now()}
+	socket := &udpSocket{conn: conn, dst: dst}
+	socket.last.Store(time.Now().UnixNano())
 
 	a.mu.Lock()
 	if a.closed {
@@ -476,9 +608,14 @@ func (s *udpSocket) write(payload []byte) (int, error) {
 
 // readFromTarget перенаправляет только ответы ожидаемого назначения.
 func (a *udpAssociation) readFromTarget(socket *udpSocket) {
-	buf := make([]byte, 65535)
+	// Полезная нагрузка читается со смещением под наибольший заголовок:
+	// заголовок ответа записывается перед ней без копирования данных.
+	const headroom = 22
+	buf := make([]byte, headroom+65535)
+	headerLen := socks.UDPHeaderLen(socket.dst)
+	offset := headroom - headerLen
 	for {
-		n, from, err := socket.conn.ReadFromUDPAddrPort(buf)
+		n, from, err := socket.conn.ReadFromUDPAddrPort(buf[headroom:])
 		if err != nil {
 			a.removeSocket(socket)
 			return
@@ -486,25 +623,26 @@ func (a *udpAssociation) readFromTarget(socket *udpSocket) {
 		if netip.AddrPortFrom(from.Addr().Unmap(), from.Port()) != socket.dst {
 			continue
 		}
-		// Время последнего использования обновляется под блокировкой:
-		// его читает горутина, удаляющая неиспользуемые сокеты.
-		a.mu.Lock()
-		socket.last = time.Now()
-		a.lastActivity = socket.last
-		a.mu.Unlock()
+		// Отметки активности атомарны: их читает горутина, удаляющая
+		// неиспользуемые сокеты, без блокировки на пути пакета.
+		now := time.Now().UnixNano()
+		socket.last.Store(now)
+		a.lastActivity.Store(now)
 
-		// Ответ содержит адрес назначения и отправляется клиенту.
-		reply := socks.BuildUDPRequest(socket.dst, buf[:n])
-		clientUDP := net.UDPAddrFromAddrPort(a.clientAddress())
-		if _, err := a.clientConn.WriteToUDP(reply, clientUDP); err != nil {
+		// Ответ содержит адрес назначения и отправляется клиенту:
+		// заголовок пишется перед уже прочитанной нагрузкой.
+		socks.PutUDPHeader(buf[offset:headroom], socket.dst)
+		reply := buf[offset : headroom+n]
+		clientAddr := a.responseAddr()
+		if _, err := a.clientConn.WriteToUDPAddrPort(reply, clientAddr); err != nil {
 			a.removeSocket(socket)
 			if a.manager.server.logger.Enabled(logging.LevelDebug) {
-				a.manager.server.logger.Debug("failed to send the udp reply", "to", clientUDP.String(), "error", err.Error())
+				a.manager.server.logger.Debug("failed to send the udp reply", "to", clientAddr.String(), "error", err.Error())
 			}
 			return
 		}
 		if a.manager.server.logger.Enabled(logging.LevelDebug) {
-			a.manager.server.logger.Debug("udp reply", "to", clientUDP.String(), "bytes", len(reply))
+			a.manager.server.logger.Debug("udp reply", "to", clientAddr.String(), "bytes", len(reply))
 		}
 		a.counter.UDPPacket()
 	}
@@ -567,11 +705,11 @@ func (a *udpAssociation) expire(cfg *config.Config) {
 				continue
 			}
 
-			cutoff := time.Now().Add(-idle)
+			cutoff := time.Now().Add(-idle).UnixNano()
 			a.mu.Lock()
 			var expired []*udpSocket
 			for dst, socket := range a.sockets {
-				if socket.last.Before(cutoff) {
+				if socket.last.Load() < cutoff {
 					expired = append(expired, socket)
 					delete(a.sockets, dst)
 				}
@@ -583,7 +721,7 @@ func (a *udpAssociation) expire(cfg *config.Config) {
 
 			// Ассоциация без активности завершается: клиент узнаёт об
 			// этом по закрытию управляющего соединения.
-			if a.activitySince().Before(cutoff) {
+			if a.lastActivity.Load() < cutoff {
 				a.manager.server.logger.Debug("udp association expired", "idle", idle.String())
 				a.close()
 				return
@@ -605,6 +743,8 @@ func (a *udpAssociation) close() {
 		sockets = append(sockets, socket)
 	}
 	a.sockets = make(map[netip.AddrPort]*udpSocket)
+	// Разрешения больше не нужны: их результаты отбрасываются по closed.
+	a.resolving = make(map[udpDestination]struct{})
 	close(a.done)
 	a.mu.Unlock()
 

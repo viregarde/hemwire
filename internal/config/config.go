@@ -6,6 +6,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"runtime"
 	"time"
 )
@@ -91,6 +92,15 @@ type Timeout struct {
 	ioTCPSet, ioUDPSet bool
 	// TCPFinWait — таймаут состояния FIN-WAIT-2.
 	TCPFinWait int
+	// TCPKeepAlive — период проверок живости клиентских соединений в
+	// секундах. Ноль отключает проверки. Проверки обнаруживают мёртвых
+	// клиентов, не закрывших соединение, при отключённом таймауте простоя.
+	TCPKeepAlive int
+}
+
+// KeepAliveDuration возвращает период проверок живости в виде длительности.
+func (t Timeout) KeepAliveDuration() time.Duration {
+	return secondsToDuration(t.TCPKeepAlive)
 }
 
 // NegotiateDuration возвращает таймаут согласования в виде длительности.
@@ -139,6 +149,10 @@ type Config struct {
 	Listen []ListenAddress
 	// External — список адресов для исходящих соединений.
 	External []string
+	// ExternalAddrs — разобранные адреса External в порядке конфигурации.
+	// Заполняется при проверке конфигурации, чтобы исходящие соединения
+	// не разбирали строки заново.
+	ExternalAddrs []netip.Addr
 	// ExternalRotation — способ выбора внешнего адреса.
 	ExternalRotation string
 	// SocksAuth — методы аутентификации, предлагаемые для запросов
@@ -204,11 +218,12 @@ func Default() *Config {
 		ExternalRotation: "none",
 		SocksAuth:        []string{"none"},
 		Timeout: Timeout{
-			Negotiate: 30,
-			Connect:   30,
-			IO:        0,
-			IOTCP:     0,
-			IOUDP:     86400,
+			Negotiate:    30,
+			Connect:      30,
+			IO:           0,
+			IOTCP:        0,
+			IOUDP:        86400,
+			TCPKeepAlive: 60,
 		},
 		UDPPortLow:         0,
 		UDPPortHigh:        0,

@@ -84,7 +84,10 @@ func (s *Server) resolveHost(ctx context.Context, host string) ([]netip.Addr, er
 	if resolver == nil {
 		resolver = defaultResolver()
 	}
-	addrs, err := resolver.LookupIP(ctx, host)
+	// Одновременные запросы одного имени выполняют один DNS-запрос.
+	addrs, err := s.resolveGroup.do(ctx, host, func(ctx context.Context) ([]netip.Addr, error) {
+		return resolver.LookupIP(ctx, host)
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -191,6 +191,7 @@ timeouts:
   io_tcp: 40
   io_udp: 50
   tcp_fin_wait: 60
+  tcp_keepalive: 70
 `)
 	if cfg.Timeout.Negotiate != 10 {
 		t.Errorf("Negotiate = %d, want 10", cfg.Timeout.Negotiate)
@@ -210,6 +211,20 @@ timeouts:
 	if cfg.Timeout.TCPFinWait != 60 {
 		t.Errorf("TCPFinWait = %d, want 60", cfg.Timeout.TCPFinWait)
 	}
+	if cfg.Timeout.TCPKeepAlive != 70 {
+		t.Errorf("TCPKeepAlive = %d, want 70", cfg.Timeout.TCPKeepAlive)
+	}
+}
+
+func TestParseTimeoutsKeepAliveDefault(t *testing.T) {
+	cfg := parseString(t, "listen:\n  - address: 127.0.0.1\n    port: 1080\n")
+	if cfg.Timeout.TCPKeepAlive != 60 {
+		t.Errorf("TCPKeepAlive = %d, want the default 60", cfg.Timeout.TCPKeepAlive)
+	}
+	cfg = parseString(t, "timeouts:\n  tcp_keepalive: 0\n")
+	if cfg.Timeout.TCPKeepAlive != 0 {
+		t.Errorf("TCPKeepAlive = %d, want the explicit zero", cfg.Timeout.TCPKeepAlive)
+	}
 }
 
 func TestParseTimeoutsExplicitZero(t *testing.T) {
@@ -221,10 +236,12 @@ timeouts:
   io_tcp: 0
   io_udp: 0
   tcp_fin_wait: 0
+  tcp_keepalive: 0
 `)
 	if cfg.Timeout.Negotiate != 0 || cfg.Timeout.Connect != 0 ||
 		cfg.Timeout.IO != 0 || cfg.Timeout.IOTCP != 0 ||
-		cfg.Timeout.IOUDP != 0 || cfg.Timeout.TCPFinWait != 0 {
+		cfg.Timeout.IOUDP != 0 || cfg.Timeout.TCPFinWait != 0 ||
+		cfg.Timeout.TCPKeepAlive != 0 {
 		t.Fatalf("explicit zero timeouts were not preserved: %+v", cfg.Timeout)
 	}
 }

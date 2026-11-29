@@ -133,18 +133,31 @@ func (s *Server) dialAddress(ctx context.Context, address netip.AddrPort, cfg *c
 // externalAddress выбирает только адрес из списка external. UDP connect
 // запрашивает маршрут у ядра без отправки датаграмм.
 func externalAddress(ctx context.Context, dst netip.AddrPort, cfg *config.Config) (netip.Addr, error) {
-	candidates := make([]netip.Addr, 0, len(cfg.External))
-	for _, text := range cfg.External {
-		addr, err := netip.ParseAddr(text)
-		if err == nil && addr.Unmap().Is4() == dst.Addr().Unmap().Is4() {
-			candidates = append(candidates, addr.Unmap())
+	addrs := externalAddrs(cfg)
+	is4 := dst.Addr().Unmap().Is4()
+	// Для режимов без выбора маршрута достаточно первого подходящего
+	// адреса: перебор не выделяет память.
+	first := netip.Addr{}
+	count := 0
+	for _, addr := range addrs {
+		if addr.Is4() == is4 {
+			if count == 0 {
+				first = addr
+			}
+			count++
 		}
 	}
-	if len(candidates) == 0 {
+	if count == 0 {
 		return netip.Addr{}, fmt.Errorf("no external address for %s", dst)
 	}
 	if cfg.ExternalRotation != "route" {
-		return candidates[0], nil
+		return first, nil
+	}
+	candidates := make([]netip.Addr, 0, count)
+	for _, addr := range addrs {
+		if addr.Is4() == is4 {
+			candidates = append(candidates, addr)
+		}
 	}
 	probe := func(local net.Addr) (netip.Addr, error) {
 		d := net.Dialer{LocalAddr: local}
@@ -180,4 +193,21 @@ func externalAddress(ctx context.Context, dst netip.AddrPort, cfg *config.Config
 // имени пользователя.
 func normalizeUser(user string) string {
 	return strings.TrimSpace(user)
+}
+
+// externalAddrs возвращает разобранные внешние адреса конфигурации.
+//
+// Конфигурация, прошедшая проверку, содержит готовые адреса; запасной
+// разбор поддерживает конфигурации, собранные вручную в тестах.
+func externalAddrs(cfg *config.Config) []netip.Addr {
+	if len(cfg.ExternalAddrs) > 0 || len(cfg.External) == 0 {
+		return cfg.ExternalAddrs
+	}
+	out := make([]netip.Addr, 0, len(cfg.External))
+	for _, text := range cfg.External {
+		if addr, err := netip.ParseAddr(text); err == nil {
+			out = append(out, addr.Unmap())
+		}
+	}
+	return out
 }

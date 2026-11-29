@@ -25,10 +25,16 @@ func TestListenerRetriesAndReportsFailure(t *testing.T) {
 	defer ln.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	set := &listenerSet{listeners: []net.Listener{ln}, ctx: ctx, accepted: make(chan net.Conn), errs: make(chan error)}
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
+	handled := make(chan net.Conn, 1)
+	set := &listenerSet{
+		listeners: []net.Listener{ln},
+		ctx:       ctx,
+		errs:      make(chan error, 1),
+		handler:   func(conn net.Conn) { handled <- conn },
+	}
 	calls := 0
 	go set.acceptLoop(scriptedListener{ln, func() (net.Conn, error) {
 		calls++
@@ -41,11 +47,15 @@ func TestListenerRetriesAndReportsFailure(t *testing.T) {
 			return nil, syscall.EINVAL
 		}
 	}})
-	if got, err := set.Accept(ctx); err != nil || got != a {
-		t.Fatalf("Accept = %v, %v", got, err)
+	select {
+	case got := <-handled:
+		if got != a {
+			t.Fatalf("handled conn = %v, want %v", got, a)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the connection was not handled")
 	}
-	srv := &Server{listeners: set}
-	if err := srv.Serve(ctx); !errors.Is(err, syscall.EINVAL) {
+	if err := set.Wait(ctx); !errors.Is(err, syscall.EINVAL) {
 		t.Fatalf("fatal accept error = %v", err)
 	}
 }

@@ -73,12 +73,17 @@ func (c *Config) resolve() error {
 	if c.UDPPortLow != 0 && c.UDPPortHigh != 0 && c.UDPPortLow > c.UDPPortHigh {
 		c.UDPPortLow, c.UDPPortHigh = c.UDPPortHigh, c.UDPPortLow
 	}
+	// Адреса разбираются один раз при проверке конфигурации: горячий путь
+	// исходящих соединений работает с готовыми адресами.
+	c.ExternalAddrs = c.ExternalAddrs[:0]
 	for _, address := range c.External {
-		if _, err := netip.ParseAddr(address); err != nil {
+		addr, err := netip.ParseAddr(address)
+		if err != nil {
 			return fmt.Errorf("external: invalid IP address %q", address)
 		}
+		c.ExternalAddrs = append(c.ExternalAddrs, addr.Unmap())
 	}
-	for _, value := range []int{c.Timeout.Negotiate, c.Timeout.Connect, c.Timeout.IO, c.Timeout.IOTCP, c.Timeout.IOUDP, c.Timeout.TCPFinWait} {
+	for _, value := range []int{c.Timeout.Negotiate, c.Timeout.Connect, c.Timeout.IO, c.Timeout.IOTCP, c.Timeout.IOUDP, c.Timeout.TCPFinWait, c.Timeout.TCPKeepAlive} {
 		if !validSeconds(value) {
 			return fmt.Errorf("timeouts: seconds out of range: %d", value)
 		}

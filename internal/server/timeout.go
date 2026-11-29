@@ -1,10 +1,33 @@
 package server
 
 import (
+	"net"
 	"time"
 
 	"hemwire/internal/config"
 )
+
+// applyTCPKeepAlive включает проверки живости клиентского соединения.
+//
+// Параметр timeouts.tcp_keepalive задаёт период проверок. Проверки
+// обнаруживают мёртвых клиентов, не закрывших соединение: при отключённом
+// таймауте простоя такая сессия иначе занимала бы место бесконечно.
+// Нулевое значение оставляет настройку среды выполнения.
+//
+// Ошибки игнорируются: параметр необязателен, и его применение не должно
+// прерывать сессию.
+func applyTCPKeepAlive(conn net.Conn, cfg *config.Config) {
+	period := cfg.Timeout.KeepAliveDuration()
+	if period <= 0 {
+		return
+	}
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tcp.SetKeepAlive(true)
+	_ = tcp.SetKeepAlivePeriod(period)
+}
 
 // connectTimeout возвращает таймаут установки соединения для сессии.
 //
